@@ -15,10 +15,13 @@ import {
   WifiOff 
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { formatDeviceId } from "@/lib/device";
 
 interface Device {
   id: string;
+  display_id?: string;
   name: string;
+  platform?: string | null;
   status: "online" | "offline";
   last_seen: string;
 }
@@ -145,9 +148,7 @@ export function Dashboard({ onConnect }: { onConnect: (id: string) => void }) {
           <AnimatePresence mode="popLayout">
             {filteredDevices.map((device) => {
               const isOnline = device.status === "online";
-              const shortId = device.id.length > 14 
-                ? `${device.id.substring(0, 8)}...${device.id.substring(device.id.length - 4)}` 
-                : device.id;
+              const shortId = device.display_id || formatDeviceId(device.id);
 
               return (
                 <motion.div
@@ -202,7 +203,7 @@ export function Dashboard({ onConnect }: { onConnect: (id: string) => void }) {
                         <div 
                           onClick={(e) => handleCopyId(e, device.id)}
                           className="mt-2 flex items-center justify-between bg-secondary/30 hover:bg-secondary/50 border border-border/30 rounded-md px-2 py-1 cursor-pointer transition-colors"
-                          title="Click to copy Device ID"
+                          title={`Copy Device ID (${shortId})`}
                         >
                           <span className="text-[11px] font-mono text-muted-foreground truncate">
                             {shortId}
@@ -218,11 +219,14 @@ export function Dashboard({ onConnect }: { onConnect: (id: string) => void }) {
                       </div>
 
                       {/* Status / Activity */}
-                      {device.last_seen && (
-                        <div className="text-[11px] text-muted-foreground/70 font-mono py-1">
-                          {device.last_seen}
-                        </div>
-                      )}
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground/70 font-mono py-1">
+                        <span className="truncate">{device.last_seen}</span>
+                        {device.platform && (
+                          <span className="shrink-0 text-[10px] uppercase tracking-wider text-muted-foreground">
+                            {device.platform}
+                          </span>
+                        )}
+                      </div>
 
                       {/* Connect Button */}
                       <div className="pt-2">

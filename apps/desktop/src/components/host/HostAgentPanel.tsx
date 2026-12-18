@@ -11,16 +11,43 @@ import {
   Check, 
   Radio, 
   ShieldCheck, 
-  CheckCircle2, 
   Cpu,
   Lock,
-  Unlock
+  Unlock,
+  Laptop,
+  Monitor,
+  Trash2,
+  KeyRound
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 
+interface HostPermissions {
+  screen: boolean;
+  mouse: boolean;
+  keyboard: boolean;
+  clipboard: boolean;
+  files: boolean;
+  audio: boolean;
+}
+
+interface TrustedDevice {
+  device_id: string;
+  name: string;
+  platform: string;
+  public_key: string;
+  added_at: number;
+}
+
 interface HostStatus {
   state: "idle" | "awaiting_approval" | "active";
+  reconnecting?: boolean;
   client_name?: string;
+  client_device_id?: string;
+  client_platform?: string;
+  client_address?: string;
+  client_verified?: boolean;
+  client_public_key?: string;
+  permissions?: HostPermissions;
   duration?: string;
   network?: string;
   fps?: number;
@@ -28,19 +55,53 @@ interface HostStatus {
   latency?: string;
 }
 
+const DEFAULT_PERMISSIONS: HostPermissions = {
+  screen: true,
+  mouse: true,
+  keyboard: true,
+  clipboard: true,
+  files: true,
+  audio: true,
+};
+
+const PERMISSION_LABELS: Array<{ key: keyof HostPermissions; label: string }> = [
+  { key: "screen", label: "Display" },
+  { key: "mouse", label: "Mouse" },
+  { key: "keyboard", label: "Keyboard" },
+  { key: "clipboard", label: "Clipboard" },
+  { key: "files", label: "Files" },
+  { key: "audio", label: "Audio" },
+];
+
 export function HostAgentPanel() {
   const [deviceId, setDeviceId] = useState("Loading...");
   const [status, setStatus] = useState<HostStatus>({ state: "idle" });
   const [copied, setCopied] = useState(false);
   const [autoAccept, setAutoAccept] = useState(false);
+  const [permissions, setPermissions] = useState<HostPermissions>(DEFAULT_PERMISSIONS);
+  const [rememberDevice, setRememberDevice] = useState(false);
+  const [trustedDevices, setTrustedDevices] = useState<TrustedDevice[]>([]);
+
+  const refreshTrustedDevices = () => {
+    invoke<TrustedDevice[]>("get_trusted_devices")
+      .then((devices) => setTrustedDevices(Array.isArray(devices) ? devices : []))
+      .catch(console.error);
+  };
 
   useEffect(() => {
     invoke<string>("get_local_device_id").then(setDeviceId).catch(console.error);
     invoke<boolean>("get_auto_accept").then(setAutoAccept).catch(console.error);
+    refreshTrustedDevices();
 
     const interval = setInterval(() => {
       invoke<HostStatus>("get_host_session_status")
-        .then(setStatus)
+        .then((next) => {
+          setStatus(next);
+          // Reset approval-only controls once the request leaves the pending state.
+          if (next.state !== "awaiting_approval") {
+            setRememberDevice(false);
+          }
+        })
         .catch(console.error);
     }, 1000);
     return () => clearInterval(interval);
@@ -53,7 +114,24 @@ export function HostAgentPanel() {
   };
 
   const handleApprove = (allow: boolean) => {
-    invoke("approve_connection", { allowed: allow }).catch(console.error);
+    invoke("approve_connection", {
+      allowed: allow,
+      permissions: allow ? { ...permissions, terminal: false } : null,
+      remember: allow ? rememberDevice : false,
+    })
+      .then(() => {
+        if (allow) {
+          setRememberDevice(false);
+          refreshTrustedDevices();
+        }
+      })
+      .catch(console.error);
+  };
+
+  const handleRemoveTrusted = (publicKey: string) => {
+    invoke("remove_trusted_device", { publicKey })
+      .then(() => refreshTrustedDevices())
+      .catch(console.error);
   };
 
   const handleDisconnect = () => {
@@ -108,7 +186,7 @@ export function HostAgentPanel() {
               <ShieldCheck className="h-3.5 w-3.5 text-primary shrink-0" />
               <span>Your Device ID</span>
             </div>
-            <div className="font-mono text-xs sm:text-sm font-bold text-foreground select-all bg-background/60 px-3 py-1.5 rounded-md border border-border/40 break-all leading-relaxed">
+            <div className="font-mono text-base sm:text-lg font-bold tracking-[0.15em] text-foreground select-all bg-background/60 px-3 py-1.5 rounded-md border border-border/40 leading-relaxed">
               {deviceId}
             </div>
           </div>
@@ -135,7 +213,9 @@ export function HostAgentPanel() {
         <div className="mt-4 pt-4 border-t border-border/30 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5 min-w-0 flex-1">
             <h4 className="text-sm font-semibold text-foreground">Unattended Access</h4>
-            <p className="text-[11px] text-muted-foreground">Automatically accept incoming connection requests without prompting.</p>
+            <p className="text-[11px] text-muted-foreground">
+              Auto-accept requests only from devices you explicitly mark as trusted when approving.
+            </p>
           </div>
           <Button
             variant={autoAccept ? "default" : "outline"}
@@ -144,9 +224,53 @@ export function HostAgentPanel() {
             className={`h-8 gap-2 text-xs font-medium transition-all shrink-0 ${autoAccept ? "bg-amber-500 hover:bg-amber-600 text-black border-none" : "border-border/60 hover:bg-secondary/60 text-muted-foreground"}`}
           >
             {autoAccept ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-            {autoAccept ? "Auto-Accept: ON" : "Auto-Accept: OFF"}
+            {autoAccept ? "Trusted Auto-Accept: ON" : "Trusted Auto-Accept: OFF"}
           </Button>
         </div>
+      </div>
+
+      {/* Trusted Devices */}
+      <div className="rounded-2xl border border-border/40 bg-card/30 p-5 backdrop-blur-sm">
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+            <KeyRound className="h-3.5 w-3.5 text-primary" />
+            <span>Trusted Devices</span>
+          </div>
+          <span className="text-[10px] text-muted-foreground">{trustedDevices.length} remembered</span>
+        </div>
+        {trustedDevices.length === 0 ? (
+          <p className="text-[11px] text-muted-foreground">
+            No trusted devices yet. Approve a request with “Remember this PC” to enable unattended access from that verified device.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {trustedDevices.map((device) => (
+              <div
+                key={device.public_key}
+                className="flex items-center justify-between gap-3 bg-background/40 border border-border/30 rounded-lg px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-foreground truncate">{device.name}</p>
+                  <p className="text-[10px] font-mono text-muted-foreground truncate">
+                    {[device.device_id, device.platform].filter(Boolean).join(" · ")}
+                  </p>
+                  <p className="text-[10px] font-mono text-muted-foreground/70 truncate" title={device.public_key}>
+                    key {device.public_key.slice(0, 16)}…
+                  </p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10 shrink-0"
+                  onClick={() => handleRemoveTrusted(device.public_key)}
+                  title="Revoke trusted device"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Dynamic State Display */}
@@ -172,32 +296,106 @@ export function HostAgentPanel() {
               </div>
 
               <div className="bg-secondary/30 border border-border/30 rounded-lg p-3 mb-4 text-xs">
-                <p className="text-foreground">
-                  <span className="font-bold text-amber-400">{status.client_name || "Remote Client"}</span> is requesting session control.
-                </p>
-
-                <div className="mt-2.5 pt-2 border-t border-border/30 grid grid-cols-3 gap-2 text-[11px]">
-                  <div className="flex items-center gap-1 text-foreground/80">
-                    <CheckCircle2 className="h-3 w-3 text-emerald-400" />
-                    <span>Display</span>
+                <div className="flex items-start gap-3">
+                  <div className="h-9 w-9 rounded-lg bg-amber-500/10 border border-amber-500/25 flex items-center justify-center shrink-0">
+                    <Laptop className="h-4 w-4 text-amber-400" />
                   </div>
-                  <div className="flex items-center gap-1 text-foreground/80">
-                    <CheckCircle2 className="h-3 w-3 text-emerald-400" />
-                    <span>Input</span>
-                  </div>
-                  <div className="flex items-center gap-1 text-foreground/80">
-                    <CheckCircle2 className="h-3 w-3 text-emerald-400" />
-                    <span>Audio</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-sm font-bold text-foreground break-words">
+                        {status.client_name || "Unknown PC"}
+                      </p>
+                      {status.client_verified && (
+                        <Badge variant="outline" className="gap-1 bg-emerald-500/10 text-emerald-400 border-emerald-500/30 text-[10px] px-1.5 py-0">
+                          <ShieldCheck className="h-3 w-3" />
+                          Verified
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      is requesting remote control of this PC.
+                    </p>
                   </div>
                 </div>
+
+                <div className="mt-3 pt-3 border-t border-border/30 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2 bg-background/40 border border-border/30 rounded-md px-2.5 py-1.5 min-w-0">
+                    <span className="text-[10px] text-muted-foreground uppercase tracking-wider shrink-0">Device ID</span>
+                    <span className="font-mono font-semibold text-foreground truncate">
+                      {status.client_device_id || "Unknown"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 bg-background/40 border border-border/30 rounded-md px-2.5 py-1.5 min-w-0">
+                    <span className="text-[10px] text-muted-foreground uppercase tracking-wider shrink-0 flex items-center gap-1">
+                      <Monitor className="h-3 w-3" />
+                      Platform
+                    </span>
+                    <span className="font-semibold text-foreground truncate">
+                      {status.client_platform || "Unknown"}
+                    </span>
+                  </div>
+                  {status.client_address && (
+                    <div className="flex items-center justify-between gap-2 bg-background/40 border border-border/30 rounded-md px-2.5 py-1.5 min-w-0 sm:col-span-2">
+                      <span className="text-[10px] text-muted-foreground uppercase tracking-wider shrink-0">Address</span>
+                      <span className="font-mono font-semibold text-foreground truncate">
+                        {status.client_address}
+                      </span>
+                    </div>
+                  )}
+                  {status.client_public_key && (
+                    <div className="flex items-center justify-between gap-2 bg-background/40 border border-border/30 rounded-md px-2.5 py-1.5 min-w-0 sm:col-span-2">
+                      <span className="text-[10px] text-muted-foreground uppercase tracking-wider shrink-0">Key Fingerprint</span>
+                      <span className="font-mono font-semibold text-foreground truncate" title={status.client_public_key}>
+                        {status.client_public_key.slice(0, 16)}…
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-3 pt-3 border-t border-border/30">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider mb-2">
+                    Grant Permissions
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {PERMISSION_LABELS.map(({ key, label }) => (
+                      <label
+                        key={key}
+                        className="flex items-center gap-2 bg-background/40 border border-border/30 rounded-md px-2.5 py-1.5 cursor-pointer select-none"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={permissions[key]}
+                          onChange={(e) =>
+                            setPermissions((prev) => ({ ...prev, [key]: e.target.checked }))
+                          }
+                          className="accent-amber-500 h-3.5 w-3.5"
+                        />
+                        <span className="text-[11px] text-foreground/90">{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="mt-3 pt-2 border-t border-border/30 flex items-start gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rememberDevice}
+                    onChange={(e) => setRememberDevice(e.target.checked)}
+                    className="accent-emerald-500 h-3.5 w-3.5 mt-0.5"
+                  />
+                  <span className="text-[11px] text-muted-foreground">
+                    <span className="font-semibold text-foreground">Remember this PC</span> — allow trusted auto-accept for this verified public key in future.
+                  </span>
+                </label>
               </div>
 
               <div className="flex gap-2.5 mt-auto">
                 <Button 
                   onClick={() => handleApprove(true)} 
-                  className="bg-amber-500 hover:bg-amber-600 text-black font-semibold flex-1 h-9 text-xs active:scale-95"
+                  disabled={!permissions.screen}
+                  className="bg-amber-500 hover:bg-amber-600 text-black font-semibold flex-1 h-9 text-xs active:scale-95 disabled:opacity-50"
                 >
-                  Approve
+                  Approve Access
                 </Button>
                 <Button 
                   variant="outline" 
@@ -233,8 +431,23 @@ export function HostAgentPanel() {
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
                 <div className="bg-secondary/30 border border-border/30 rounded-lg p-2.5 min-w-0">
-                  <span className="text-[10px] text-muted-foreground uppercase tracking-wider block">Peer</span>
-                  <span className="font-semibold text-xs text-foreground truncate block">{status.client_name || "Connected"}</span>
+                  <span className="text-[10px] text-muted-foreground uppercase tracking-wider flex items-center gap-1">
+                    Peer
+                    {status.client_verified && <ShieldCheck className="h-3 w-3 text-emerald-400" />}
+                  </span>
+                  <span className="font-semibold text-xs text-foreground truncate block" title={status.client_name}>
+                    {status.client_name || "Connected"}
+                  </span>
+                  {(status.client_device_id || status.client_platform) && (
+                    <span className="text-[10px] font-mono text-muted-foreground truncate block mt-0.5">
+                      {[status.client_device_id, status.client_platform].filter(Boolean).join(" · ")}
+                    </span>
+                  )}
+                  {status.client_address && (
+                    <span className="text-[10px] font-mono text-muted-foreground/80 truncate block" title={status.client_address}>
+                      {status.client_address}
+                    </span>
+                  )}
                 </div>
 
                 <div className="bg-secondary/30 border border-border/30 rounded-lg p-2.5">

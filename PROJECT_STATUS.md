@@ -63,6 +63,29 @@ mocked. These are being replaced with real implementations:
   viewer-reported WebCodecs decode latency, in addition to FPS/bitrate/RTT.
   Packet loss is reported as reliable (SCTP retransmits).
 
+- **Session lifecycle + reconnect** (DONE): real WebRTC peer-state events drive
+  the viewer UI; ICE-restart renegotiation is supported; the signaling client
+  reconnects with backoff and resumes its host session ID; the signaling server
+  keeps a detached session's viewer association briefly for host resume, relays
+  host rejections (`session_rejected`), and no longer expires live host sessions.
+- **Cryptographic peer authentication** (DONE): every SDP offer carries a signed
+  Ed25519 `viewerAuth` proof and every answer a signed `hostAuth` proof binding
+  session ID, device ID, full public key, metadata, timestamp, and one-time
+  nonce. Hosts reject missing/stale/replayed/invalid offers; viewers verify the
+  host's advertised public key. Host approval shows a Verified badge + key
+  fingerprint. Unit tests cover sign/verify/tamper rejection.
+- **Real host-granted permissions + trusted devices** (DONE): approval UI lets
+  the host toggle Display/Mouse/Keyboard/Clipboard/Files/Audio and the Rust host
+  loops enforce them. "Remember this PC" stores verified public keys locally in
+  `trusted_devices.json`; trusted auto-accept only applies to remembered devices
+  and can be revoked from the host panel.
+- **Clipboard + multi-monitor** (DONE): `sync_clipboard` command implemented;
+  viewer discovers host monitors through the data channel and cycles real
+  monitors instead of toggling a hardcoded index.
+- **TURN deployment hardening** (DONE): `docker-compose.turn.yml` requires
+  credentials from the environment, adds long-term credentials/fingerprint and
+  peer-IP guards, and `docs/configuration.md` documents secure deployment.
+
 ## Remaining Work Toward the Goal (1080p low-latency workstation)
 
 - **Hardware video encode**: the `video` crate's `HardwareVideoEncoder` is still

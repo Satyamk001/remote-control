@@ -19,6 +19,7 @@ export class MessageValidator {
                 case 'join_session':
                 case 'sdp_offer':
                 case 'sdp_answer':
+                case 'session_rejected':
                     if (typeof parsed.sessionId === 'string') {
                         return parsed as SignalingMessage;
                     }

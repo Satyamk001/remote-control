@@ -9,7 +9,6 @@ use webrtc::{
         peer_connection_state::RTCPeerConnectionState,
         RTCPeerConnection,
     },
-    track::track_local::{track_local_static_rtp::TrackLocalStaticRTP, TrackLocal},
     ice_transport::ice_candidate::RTCIceCandidateInit,
 };
 use tokio::sync::mpsc;
@@ -29,6 +28,7 @@ impl WebRtcTransport {
         data_tx: mpsc::Sender<Vec<u8>>,
         video_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
         audio_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+        state_tx: mpsc::UnboundedSender<String>,
     ) -> Result<Self, WebRtcError> {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().map_err(|e| WebRtcError::SdkError(e.to_string()))?;
@@ -87,11 +87,16 @@ impl WebRtcTransport {
         // (connected, then the peer sent Close Notify / disconnected).
         let ever_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ever_connected_cb = ever_connected.clone();
+        let state_tx_cb = state_tx.clone();
         peer_connection.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             info!("Peer Connection State has changed: {}", s);
             match s {
                 RTCPeerConnectionState::Connected => {
                     ever_connected_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = state_tx_cb.send("connected".to_string());
+                }
+                RTCPeerConnectionState::Disconnected => {
+                    let _ = state_tx_cb.send("reconnecting".to_string());
                 }
                 RTCPeerConnectionState::Failed => {
                     if ever_connected_cb.load(std::sync::atomic::Ordering::Relaxed) {
@@ -99,6 +104,10 @@ impl WebRtcTransport {
                     } else {
                         error!("Peer Connection failed before connecting. P2P NAT Traversal may have failed; consider configuring a TURN relay.");
                     }
+                    let _ = state_tx_cb.send("failed".to_string());
+                }
+                RTCPeerConnectionState::Closed => {
+                    let _ = state_tx_cb.send("ended".to_string());
                 }
                 _ => {}
             }

@@ -67,7 +67,7 @@ wss.on('connection', (ws, req) => {
         const messageStr = data.toString();
         const msg = MessageValidator.validate(messageStr);
         if (msg) {
-            controller.handleMessage(connectionId, msg);
+            controller.handleMessage(connectionId, msg, ip);
         } else {
             ws.send(JSON.stringify({ type: 'error', message: 'Invalid message format' }));
         }

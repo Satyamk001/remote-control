@@ -3,17 +3,20 @@
     windows_subsystem = "windows"
 )]
 
-use networking::signaling::SignalingClient;
-use tracing::{info, error};
+use networking::signaling::{AuthProof, SignalingClient, SignalingEvent, ViewerInfo};
+use networking::protocol::Permissions;
+use tracing::{info, error, warn};
 use tokio::net::TcpListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tauri::Manager;
-use webrtc::track::track_local::TrackLocalWriter;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
 
 static BYTES_SENT: AtomicUsize = AtomicUsize::new(0);
 static BYTES_RECEIVED: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_BITRATE: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_FPS: AtomicUsize = AtomicUsize::new(0);
+static FRAMES_SENT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_LATENCY: AtomicUsize = AtomicUsize::new(42);
 /// Viewer-controlled audio mute. When true, the host stops shipping audio PCM.
 static AUDIO_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -57,6 +60,26 @@ pub enum DataPacket {
     FileComplete { file_id: String },
     /// Viewer -> host: select the video codec ("h264" or "mjpeg").
     SetCodec { codec: String },
+    /// Viewer -> host: ask for the current list of host monitors.
+    RequestMonitors,
+    /// Host -> viewer: human-readable list of available host monitors.
+    MonitorList { monitors: Vec<String> },
+}
+
+fn list_local_monitors() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let monitors = screen_capture::dxgi::WindowsScreenCapture::list_monitors();
+        if monitors.is_empty() {
+            vec!["Display 1".to_string()]
+        } else {
+            monitors
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec!["Display 1".to_string()]
+    }
 }
 
 /// Monotonic-ish timestamp in microseconds since the UNIX epoch, used for RTT.
@@ -252,11 +275,249 @@ fn run_mock_capture(
     }
 }
 
+/// Identity of a connecting viewer, displayed to the host for approval.
+#[derive(Clone, Debug, serde::Serialize)]
+struct ClientIdentity {
+    name: String,
+    device_id: String,
+    platform: String,
+    address: Option<String>,
+    /// Full Ed25519 public key (64 hex chars) verified from the signed offer.
+    public_key: String,
+    /// True when the SDP offer carried a valid Ed25519 signature bound to the
+    /// session, device ID and timestamp.
+    verified: bool,
+}
+
+struct PendingOffer {
+    session_id: String,
+    sdp: String,
+    client: ClientIdentity,
+}
+
+/// A device the host explicitly chose to remember ("Remember this device").
+/// Auto-accept only applies to devices in this list.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct TrustedDevice {
+    device_id: String,
+    name: String,
+    platform: String,
+    public_key: String,
+    added_at: i64,
+}
+
 struct AppSession {
     webrtc: tokio::sync::RwLock<Option<std::sync::Arc<webrtc_lib::transport::WebRtcTransport>>>,
-    pending_offer: tokio::sync::RwLock<Option<(String, String)>>,
+    pending_offer: tokio::sync::RwLock<Option<PendingOffer>>,
     pending_ice: tokio::sync::RwLock<Vec<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>>,
+    /// Identity of the viewer in the current/starting session.
+    active_client: tokio::sync::RwLock<Option<ClientIdentity>>,
     auto_accept: tokio::sync::RwLock<bool>,
+    /// Granted permissions for the active session. Enforced host-side.
+    permissions: tokio::sync::RwLock<Permissions>,
+    active_session_id: tokio::sync::RwLock<Option<String>>,
+    active_since: tokio::sync::RwLock<Option<std::time::Instant>>,
+    disconnected_since: tokio::sync::RwLock<Option<std::time::Instant>>,
+    /// Last observed WebRTC connection state (connected/reconnecting/failed/ended).
+    connection_state: tokio::sync::RwLock<String>,
+    /// Viewer-side: full public key of the host we intend to connect to, from
+    /// the hosts list, used to authenticate the signed SDP answer.
+    expected_host_key: tokio::sync::RwLock<Option<String>>,
+    /// Recently seen auth-proof nonces for replay protection.
+    seen_nonces: tokio::sync::Mutex<HashMap<String, i64>>,
+    trusted_devices: tokio::sync::RwLock<HashMap<String, TrustedDevice>>,
+    data_dir: std::path::PathBuf,
+}
+
+fn default_session_permissions() -> Permissions {
+    Permissions {
+        screen: true,
+        mouse: true,
+        keyboard: true,
+        clipboard: true,
+        files: true,
+        audio: true,
+        terminal: false,
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn make_auth_proof(
+    identity: &remote_core::security::Identity,
+    kind: &str,
+    session_id: &str,
+    name: &str,
+    platform: &str,
+) -> AuthProof {
+    let mut proof = AuthProof {
+        session_id: session_id.to_string(),
+        device_id: identity.short_device_id(),
+        public_key: identity.public_key_hex(),
+        name: name.to_string(),
+        platform: platform.to_string(),
+        timestamp: now_unix(),
+        nonce: remote_core::security::random_nonce_hex(),
+        signature: String::new(),
+    };
+    let canonical = proof.canonical_message(kind);
+    proof.signature = identity.sign_hex(&canonical);
+    proof
+}
+
+fn validate_auth_proof(
+    proof: &AuthProof,
+    kind: &str,
+    expected_session: &str,
+    expected_public_key: Option<&str>,
+) -> Result<(), String> {
+    if proof.session_id != expected_session {
+        return Err("authentication proof is for a different session".into());
+    }
+    if let Some(expected) = expected_public_key {
+        if !expected.trim().is_empty() && !proof.public_key.eq_ignore_ascii_case(expected.trim()) {
+            return Err("public key does not match expected device".into());
+        }
+    }
+    let derived_id = remote_core::security::short_device_id_from_hex(&proof.public_key);
+    if derived_id.is_empty() || !proof.device_id.eq_ignore_ascii_case(&derived_id) {
+        return Err("device ID does not match the public key".into());
+    }
+    let skew = now_unix() - proof.timestamp;
+    if skew.abs() > 300 {
+        return Err("authentication proof is stale or from the future".into());
+    }
+    if proof.nonce.trim().len() < 16 {
+        return Err("authentication nonce is missing".into());
+    }
+    let canonical = proof.canonical_message(kind);
+    if !remote_core::security::verify_hex(&proof.public_key, &canonical, &proof.signature) {
+        return Err("invalid Ed25519 signature".into());
+    }
+    Ok(())
+}
+
+/// Validate a viewer's signed offer and record its nonce so the exact proof
+/// cannot be replayed. Returns the verified client identity for the host UI.
+async fn verify_and_track_offer(
+    session: &AppSession,
+    session_id: &str,
+    proof: &AuthProof,
+    address: Option<String>,
+) -> Result<ClientIdentity, String> {
+    validate_auth_proof(proof, "offer", session_id, None)?;
+    {
+        let mut seen = session.seen_nonces.lock().await;
+        let cutoff = now_unix() - 1200;
+        seen.retain(|_, ts| *ts >= cutoff);
+        if seen.contains_key(&proof.nonce) {
+            return Err("replayed authentication proof".into());
+        }
+        seen.insert(proof.nonce.clone(), proof.timestamp);
+    }
+    let device_id = remote_core::security::short_device_id_from_hex(&proof.public_key);
+    Ok(ClientIdentity {
+        name: if proof.name.trim().is_empty() {
+            "Unknown PC".to_string()
+        } else {
+            proof.name.trim().to_string()
+        },
+        device_id,
+        platform: if proof.platform.trim().is_empty() {
+            "Unknown".to_string()
+        } else {
+            proof.platform.trim().to_string()
+        },
+        address: address.filter(|a| !a.trim().is_empty()),
+        public_key: proof.public_key.clone(),
+        verified: true,
+    })
+}
+
+fn load_trusted_devices(data_dir: &std::path::Path) -> HashMap<String, TrustedDevice> {
+    let path = data_dir.join("trusted_devices.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Vec<TrustedDevice>>(&text) {
+            Ok(list) => list
+                .into_iter()
+                .map(|d| (d.public_key.to_uppercase(), d))
+                .collect(),
+            Err(e) => {
+                warn!("Ignoring invalid trusted_devices.json: {}", e);
+                HashMap::new()
+            }
+        },
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn save_trusted_devices(data_dir: &std::path::Path, devices: &HashMap<String, TrustedDevice>) {
+    let path = data_dir.join("trusted_devices.json");
+    let list: Vec<&TrustedDevice> = devices.values().collect();
+    match serde_json::to_string_pretty(&list) {
+        Ok(text) => {
+            if let Err(e) = std::fs::write(&path, text) {
+                error!("Failed to save trusted devices: {}", e);
+            }
+        }
+        Err(e) => error!("Failed to serialize trusted devices: {}", e),
+    }
+}
+
+fn format_duration(seconds: u64) -> String {
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    let s = seconds % 60;
+    if h > 0 {
+        format!("{:02}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{:02}:{:02}", m, s)
+    }
+}
+
+/// Human-readable machine name shown to remote peers.
+fn local_device_name() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME", "NAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Unknown PC".to_string()
+}
+
+/// Friendly OS label shown alongside a device.
+fn local_platform() -> String {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Short, human-friendly device ID derived from the full public key
+/// (e.g. "0039-2A6B"). The full Ed25519 public key remains the long-term
+/// cryptographic identity; this is the shareable/discovery handle.
+fn short_device_id(public_key_hex: &str) -> String {
+    remote_core::security::short_device_id_from_hex(public_key_hex)
+}
+
+/// Normalize any device ID (new short form or legacy 64-char hex key) for UI.
+fn display_device_id(device_id: &str) -> String {
+    if device_id.len() > 16 {
+        short_device_id(device_id)
+    } else {
+        device_id.to_string()
+    }
 }
 
 /// Signaling client state. Managed synchronously at startup (as `None`) so
@@ -273,12 +534,20 @@ async fn get_devices(client: tauri::State<'_, SignalingState>) -> Result<Vec<ser
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let hosts = c.hosts.read().await;
         let mut devices = Vec::new();
-        for (i, host) in hosts.iter().enumerate() {
-            let _ = i;
+        for host in hosts.iter() {
+            let display_id = display_device_id(&host.device_id);
+            let name = host
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("Host-{}", display_id));
             devices.push(serde_json::json!({
-                "id": host.device_id, // we use deviceId as the connection ID for the UI
+                "id": host.device_id, // raw signaling key used for connect_to_device
+                "display_id": display_id,
                 "session_id": host.session_id,
-                "name": format!("Host-{}", &host.device_id[..8]),
+                "name": name,
+                "platform": host.platform,
+                "public_key": host.public_key,
                 "status": "online",
                 "last_seen": "Active now"
             }));
@@ -294,7 +563,14 @@ async fn get_diagnostics() -> Result<serde_json::Value, String> {
     let bitrate_kbps = CURRENT_BITRATE.load(Ordering::Relaxed);
     let latency_ms = CURRENT_LATENCY.load(Ordering::Relaxed);
     let (_q, delay_ms) = adaptive_params(latency_ms);
-    let fps = if delay_ms > 0 { 1000 / delay_ms } else { 0 };
+    let measured_fps = CURRENT_FPS.load(Ordering::Relaxed);
+    let fps = if measured_fps > 0 {
+        measured_fps
+    } else if delay_ms > 0 {
+        (1000 / delay_ms) as usize
+    } else {
+        0
+    };
 
     let encode_us = ENCODE_LATENCY_US.load(Ordering::Relaxed);
     let capture_us = CAPTURE_LATENCY_US.load(Ordering::Relaxed);
@@ -313,7 +589,7 @@ async fn get_diagnostics() -> Result<serde_json::Value, String> {
     };
 
     Ok(serde_json::json!({
-        "fps": fps, // adaptive, derived from live RTT
+        "fps": fps, // measured captured frames/sec (falls back to adaptive before first frame)
         "bitrate": format!("{:.2} Mbps", bitrate_kbps as f64 / 1000.0),
         "rtt": format!("{}ms", latency_ms),
         // SCTP DataChannels are reliable (retransmitted), so there is no
@@ -343,26 +619,53 @@ fn report_decode_latency(micros: u32) -> Result<(), String> {
 async fn connect_to_device(
     id: String, 
     client: tauri::State<'_, SignalingState>,
-    session: tauri::State<'_, AppSession>
+    session: tauri::State<'_, AppSession>,
+    identity: tauri::State<'_, remote_core::security::Identity>,
+    app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
-    info!("Connecting to device: {}", id);
+    info!("Connecting to device: {}", display_device_id(&id));
     let c = client.read().await.clone().ok_or("No signaling client")?;
     let c = &c;
     
-    // Find session_id from id (device_id)
+    // Find session_id and expected host public key from id (device_id).
     let hosts = c.hosts.read().await;
     let target = hosts.iter().find(|h| h.device_id == id).ok_or("Host not found")?.clone();
     let session_id = target.session_id;
     drop(hosts);
 
-    info!("Found session {} for device {}", session_id, id);
+    info!("Found session {} for device {}", session_id, display_device_id(&id));
 
-    c.send_join_session(&session_id).await;
+    let viewer_name = local_device_name();
+    let viewer_platform = local_platform();
+    let viewer_device_id = identity.short_device_id();
+    let viewer_public_key = identity.public_key_hex();
+    let viewer = ViewerInfo {
+        name: Some(viewer_name.clone()),
+        device_id: Some(viewer_device_id),
+        platform: Some(viewer_platform.clone()),
+        address: None,
+        public_key: Some(viewer_public_key),
+    };
+
+    // Reset viewer-side session state before starting the new handshake.
+    *session.webrtc.write().await = None;
+    *session.pending_ice.write().await = Vec::new();
+    *session.active_session_id.write().await = Some(session_id.clone());
+    *session.expected_host_key.write().await = target
+        .public_key
+        .clone()
+        .filter(|k| !k.trim().is_empty());
+    *session.permissions.write().await = default_session_permissions();
+    *session.connection_state.write().await = "connected".to_string();
+    *session.disconnected_since.write().await = None;
+
+    c.send_join_session(&session_id, &viewer).await;
 
     let (ice_tx, mut ice_rx) = tokio::sync::mpsc::channel::<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>(32);
     let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
     let (video_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(16);
     let (audio_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(64);
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     
     let c_clone = c.clone();
     let sid = session_id.clone();
@@ -373,16 +676,97 @@ async fn connect_to_device(
         }
     });
 
-    let transport = webrtc_lib::transport::WebRtcTransport::new(false, ice_tx, data_tx, video_tx.clone(), audio_tx.clone()).await.map_err(|e| e.to_string())?;
+    let transport = webrtc_lib::transport::WebRtcTransport::new(
+        false,
+        ice_tx,
+        data_tx,
+        video_tx.clone(),
+        audio_tx.clone(),
+        state_tx,
+    ).await.map_err(|e| e.to_string())?;
+    let transport = std::sync::Arc::new(transport);
+    *session.webrtc.write().await = Some(transport.clone());
+
+    // Forward real WebRTC state changes to the UI and initiate ICE restart
+    // renegotiation when connectivity drops.
+    {
+        let app_handle = app.clone();
+        let signaling = c.clone();
+        let restart_sid = session_id.clone();
+        tokio::spawn(async move {
+            let mut last_restart: Option<std::time::Instant> = None;
+            while let Some(state_name) = state_rx.recv().await {
+                let st = app_handle.state::<AppSession>();
+                *st.connection_state.write().await = state_name.clone();
+                let _ = app_handle.emit_all(
+                    "connection_state_changed",
+                    serde_json::json!({ "state": state_name }),
+                );
+
+                let should_restart = state_name == "failed" || state_name == "reconnecting";
+                if should_restart {
+                    let can_retry = last_restart
+                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if can_retry {
+                        last_restart = Some(std::time::Instant::now());
+                        if let Some(transport) = st.webrtc.read().await.clone() {
+                            let options = webrtc::peer_connection::offer_answer_options::RTCOfferOptions {
+                                ice_restart: true,
+                                ..Default::default()
+                            };
+                            match transport.peer_connection.create_offer(Some(options)).await {
+                                Ok(offer) => {
+                                    if let Err(e) = transport
+                                        .peer_connection
+                                        .set_local_description(offer.clone())
+                                        .await
+                                    {
+                                        warn!("ICE restart set_local_description failed: {}", e);
+                                        continue;
+                                    }
+                                    let identity = app_handle.state::<remote_core::security::Identity>();
+                                    let proof = make_auth_proof(
+                                        identity.inner(),
+                                        "offer",
+                                        &restart_sid,
+                                        &local_device_name(),
+                                        &local_platform(),
+                                    );
+                                    let viewer = ViewerInfo {
+                                        name: Some(local_device_name()),
+                                        device_id: Some(identity.short_device_id()),
+                                        platform: Some(local_platform()),
+                                        address: None,
+                                        public_key: Some(identity.public_key_hex()),
+                                    };
+                                    signaling
+                                        .send_sdp_offer(&restart_sid, &offer.sdp, &viewer, Some(&proof))
+                                        .await;
+                                    info!("Sent ICE restart offer for session {}", restart_sid);
+                                }
+                                Err(e) => warn!("ICE restart create_offer failed: {}", e),
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     
     // Client Data Loop
     let dc = transport.data_channel.clone();
+    let app_for_data = app.clone();
     tokio::spawn(async move {
         let mut clip = remote_core::clipboard::ClipboardManager::new();
         let mut last_text = clip.get_text().unwrap_or_default();
         loop {
             tokio::select! {
-                Some(bytes) = data_rx.recv() => {
+                maybe = data_rx.recv() => {
+                    let Some(bytes) = maybe else {
+                        info!("Viewer data channel closed.");
+                        break;
+                    };
                     if let Ok(packet) = bincode::deserialize::<DataPacket>(&bytes) {
                         match packet {
                             DataPacket::Clipboard(text) => {
@@ -397,6 +781,22 @@ async fn connect_to_device(
                                         let _ = channel.send(&bytes.into()).await;
                                     }
                                 }
+                            }
+                            DataPacket::Disconnect => {
+                                info!("Viewer received Disconnect from host; ending session.");
+                                let st = app_for_data.state::<AppSession>();
+                                *st.connection_state.write().await = "ended".to_string();
+                                let _ = app_for_data.emit_all(
+                                    "connection_state_changed",
+                                    serde_json::json!({ "state": "ended" }),
+                                );
+                                break;
+                            }
+                            DataPacket::MonitorList { monitors } => {
+                                let _ = app_for_data.emit_all(
+                                    "monitors_changed",
+                                    serde_json::json!({ "monitors": monitors }),
+                                );
                             }
                             _ => { info!("Client received packet: {:?}", packet); }
                         }
@@ -496,15 +896,22 @@ async fn connect_to_device(
         }
     });
 
+    // First offer carries a signed viewer identity proof.
+    let proof = make_auth_proof(
+        identity.inner(),
+        "offer",
+        &session_id,
+        &viewer_name,
+        &viewer_platform,
+    );
     if let Ok(offer) = transport.peer_connection.create_offer(None).await {
         if let Ok(_) = transport.peer_connection.set_local_description(offer.clone()).await {
-            c.send_sdp_offer(&session_id, &offer.sdp).await;
-            
-            *session.webrtc.write().await = Some(std::sync::Arc::new(transport));
+            c.send_sdp_offer(&session_id, &offer.sdp, &viewer, Some(&proof)).await;
             return Ok(serde_json::json!({ "video": stream_url, "audio": audio_url }));
         }
     }
-    
+    *session.webrtc.write().await = None;
+    *session.active_session_id.write().await = None;
     Err("Failed to create offer".into())
 }
 
@@ -598,30 +1005,120 @@ async fn switch_monitor(index: u8, session: tauri::State<'_, AppSession>) -> Res
 }
 
 #[tauri::command]
+async fn request_monitors(session: tauri::State<'_, AppSession>) -> Result<(), String> {
+    let packet = DataPacket::RequestMonitors;
+    let bytes = bincode::serialize(&packet).map_err(|e| e.to_string())?;
+    if let Some(transport) = session.webrtc.read().await.as_ref() {
+        if let Some(dc) = &transport.data_channel {
+            let _ = dc.send(&bytes.into()).await;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_clipboard(text: String, session: tauri::State<'_, AppSession>) -> Result<(), String> {
+    if !session.permissions.read().await.clipboard {
+        return Err("Clipboard permission was not granted for this session".into());
+    }
+    let packet = DataPacket::Clipboard(text);
+    let bytes = bincode::serialize(&packet).map_err(|e| e.to_string())?;
+    let dc = {
+        let guard = session.webrtc.read().await;
+        guard
+            .as_ref()
+            .and_then(|t| t.data_channel.clone())
+            .ok_or("No active data channel")?
+    };
+    dc.send(&bytes.into()).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_connection_state(session: tauri::State<'_, AppSession>) -> Result<String, String> {
+    Ok(session.connection_state.read().await.clone())
+}
+
+#[tauri::command]
+async fn get_trusted_devices(session: tauri::State<'_, AppSession>) -> Result<Vec<TrustedDevice>, String> {
+    let map = session.trusted_devices.read().await;
+    let mut list: Vec<TrustedDevice> = map.values().cloned().collect();
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(list)
+}
+
+#[tauri::command]
+async fn remove_trusted_device(public_key: String, session: tauri::State<'_, AppSession>) -> Result<(), String> {
+    let mut map = session.trusted_devices.write().await;
+    map.remove(&public_key.to_uppercase());
+    save_trusted_devices(&session.data_dir, &map);
+    Ok(())
+}
+
+#[tauri::command]
 fn get_local_device_id(state: tauri::State<'_, remote_core::security::Identity>) -> String {
-    let bytes = state.verifying_key.to_bytes();
-    hex::encode(bytes).to_uppercase()
+    state.short_device_id()
 }
 
 #[tauri::command]
 async fn get_host_session_status(session: tauri::State<'_, AppSession>) -> Result<serde_json::Value, String> {
+    let transport_opt = session.webrtc.read().await.clone();
     let mut is_dead = false;
-    if let Some(transport) = session.webrtc.read().await.as_ref() {
+    if let Some(transport) = transport_opt {
         use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
         let state = transport.peer_connection.ice_connection_state();
-        
-        if state == RTCIceConnectionState::Failed || state == RTCIceConnectionState::Closed || state == RTCIceConnectionState::Disconnected {
+        let mut reconnecting = false;
+
+        if state == RTCIceConnectionState::Failed || state == RTCIceConnectionState::Closed {
             is_dead = true;
+            *session.disconnected_since.write().await = None;
+        } else if state == RTCIceConnectionState::Disconnected {
+            // Give a transient ICE disconnect a grace window to recover (the
+            // viewer also attempts ICE restart) before tearing the session down.
+            let mut since = session.disconnected_since.write().await;
+            let start = *since.get_or_insert_with(std::time::Instant::now);
+            if start.elapsed() > std::time::Duration::from_secs(15) {
+                is_dead = true;
+                *since = None;
+            } else {
+                reconnecting = true;
+            }
         } else {
+            *session.disconnected_since.write().await = None;
+        }
+
+        if !is_dead {
             let bitrate_kbps = CURRENT_BITRATE.load(Ordering::Relaxed);
             let latency_ms = CURRENT_LATENCY.load(Ordering::Relaxed);
+            let client = session.active_client.read().await.clone();
+            let active_since = *session.active_since.read().await;
+            let duration = active_since
+                .map(|t| format_duration(t.elapsed().as_secs()))
+                .unwrap_or_else(|| "00:00".to_string());
+            let measured_fps = CURRENT_FPS.load(Ordering::Relaxed);
+            let (_q, delay_ms) = adaptive_params(latency_ms);
+            let fps = if measured_fps > 0 {
+                measured_fps
+            } else if delay_ms > 0 {
+                (1000 / delay_ms) as usize
+            } else {
+                0
+            };
+            let permissions = session.permissions.read().await.clone();
             
             return Ok(serde_json::json!({
                 "state": "active",
-                "client_name": "Remote Viewer",
-                "duration": "Active",
-                "network": "WebRTC P2P",
-                "fps": 30,
+                "reconnecting": reconnecting,
+                "client_name": client.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "Remote Viewer".to_string()),
+                "client_device_id": client.as_ref().map(|c| c.device_id.clone()),
+                "client_platform": client.as_ref().map(|c| c.platform.clone()),
+                "client_address": client.as_ref().and_then(|c| c.address.clone()),
+                "client_verified": client.as_ref().map(|c| c.verified).unwrap_or(false),
+                "client_public_key": client.as_ref().map(|c| c.public_key.clone()),
+                "permissions": permissions,
+                "duration": duration,
+                "network": if reconnecting { "Reconnecting…" } else { "WebRTC P2P" },
+                "fps": fps,
                 "bitrate": format!("{:.2} Mbps", bitrate_kbps as f64 / 1000.0),
                 "latency": format!("{}ms", latency_ms)
             }));
@@ -629,13 +1126,18 @@ async fn get_host_session_status(session: tauri::State<'_, AppSession>) -> Resul
     }
     
     if is_dead {
-        *session.webrtc.write().await = None;
+        cleanup_host_session(session.inner()).await;
     }
     
-    if session.pending_offer.read().await.is_some() {
+    if let Some(pending) = session.pending_offer.read().await.as_ref() {
         return Ok(serde_json::json!({
             "state": "awaiting_approval",
-            "client_name": "Incoming Connection"
+            "client_name": pending.client.name.clone(),
+            "client_device_id": pending.client.device_id.clone(),
+            "client_platform": pending.client.platform.clone(),
+            "client_address": pending.client.address.clone(),
+            "client_verified": pending.client.verified,
+            "client_public_key": pending.client.public_key.clone()
         }));
     }
 
@@ -659,20 +1161,52 @@ async fn get_auto_accept(session: tauri::State<'_, AppSession>) -> Result<bool, 
 #[tauri::command]
 async fn approve_connection(
     allowed: bool, 
+    permissions: Option<Permissions>,
+    remember: Option<bool>,
     session: tauri::State<'_, AppSession>,
-    client: tauri::State<'_, SignalingState>
+    client: tauri::State<'_, SignalingState>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     info!("Host connection approval: {}", allowed);
     if !allowed {
-        *session.pending_offer.write().await = None;
+        let pending = session.pending_offer.write().await.take();
+        if let Some(offer) = pending {
+            if let Some(c) = client.read().await.clone() {
+                c.send_session_rejected(&offer.session_id, Some("Connection request was rejected by the host"))
+                    .await;
+            }
+        }
         session.pending_ice.write().await.clear();
         return Ok(());
     }
 
     let offer_data = session.pending_offer.write().await.take();
-    if let Some((session_id, sdp)) = offer_data {
+    if let Some(offer) = offer_data {
         let c = client.read().await.clone().ok_or("No signaling client")?;
-        process_offer_internal(session.inner(), c, session_id, sdp).await?;
+        let granted = permissions.unwrap_or_else(default_session_permissions);
+        if remember.unwrap_or(false) {
+            let key = offer.client.public_key.to_uppercase();
+            let record = TrustedDevice {
+                device_id: offer.client.device_id.clone(),
+                name: offer.client.name.clone(),
+                platform: offer.client.platform.clone(),
+                public_key: key.clone(),
+                added_at: now_unix(),
+            };
+            let mut map = session.trusted_devices.write().await;
+            map.insert(key, record);
+            save_trusted_devices(&session.data_dir, &map);
+        }
+        process_offer_internal(
+            session.inner(),
+            c,
+            offer.session_id,
+            offer.sdp,
+            Some(offer.client),
+            granted,
+            app,
+        )
+        .await?;
     }
     
     Ok(())
@@ -682,12 +1216,22 @@ async fn process_offer_internal(
     session: &AppSession,
     c: networking::signaling::SignalingClient,
     session_id: String,
-    sdp: String
+    sdp: String,
+    client: Option<ClientIdentity>,
+    permissions: Permissions,
+    app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
         // Stop any prior session's capture thread and release its DXGI
         // duplication before starting a new one. Without this, a reconnect
         // finds the duplication still held and falls back to the mock gradient.
         let my_gen = CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        *session.active_client.write().await = client;
+        *session.permissions.write().await = permissions.clone();
+        *session.active_session_id.write().await = Some(session_id.clone());
+        *session.active_since.write().await = Some(std::time::Instant::now());
+        *session.disconnected_since.write().await = None;
+        *session.connection_state.write().await = "connected".to_string();
+        *session.expected_host_key.write().await = None;
         if let Some(old) = session.webrtc.write().await.take() {
             let _ = old.peer_connection.close().await;
         }
@@ -699,6 +1243,20 @@ async fn process_offer_internal(
         let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
         let (video_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(16);
         let (audio_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(64);
+        let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        {
+            let app_state = app_handle.clone();
+            tokio::spawn(async move {
+                while let Some(state_name) = state_rx.recv().await {
+                    let st = app_state.state::<AppSession>();
+                    *st.connection_state.write().await = state_name.clone();
+                    let _ = app_state.emit_all(
+                        "connection_state_changed",
+                        serde_json::json!({ "state": state_name }),
+                    );
+                }
+            });
+        }
         
         let c_clone = c.clone();
         let sid = session_id.clone();
@@ -709,9 +1267,21 @@ async fn process_offer_internal(
             }
         });
         
-        if let Ok(transport) = webrtc_lib::transport::WebRtcTransport::new(true, ice_tx, data_tx, video_tx, audio_tx).await {
-            let vc = transport.video_channel.clone();
-            let ac = transport.audio_channel.clone();
+        if let Ok(transport) = webrtc_lib::transport::WebRtcTransport::new(
+            true,
+            ice_tx,
+            data_tx,
+            video_tx,
+            audio_tx,
+            state_tx,
+        )
+        .await
+        {
+            // Permission enforcement: do not even start screen/audio streaming
+            // when the host did not grant those capabilities.
+            let vc = if permissions.screen { transport.video_channel.clone() } else { None };
+            let ac = if permissions.audio { transport.audio_channel.clone() } else { None };
+            let data_permissions = permissions.clone();
 
             // Channel used to forward monitor-switch requests from the data loop
             // to the (blocking) capture loop. std::sync::mpsc so it can be polled
@@ -722,7 +1292,6 @@ async fn process_offer_internal(
             let dc = transport.data_channel.clone();
             let pc = transport.peer_connection.clone();
             tokio::spawn(async move {
-                use input::WindowsInputInjector;
                 let injector = input::create_injector();
                 let mut clip = remote_core::clipboard::ClipboardManager::new();
                 let mut last_text = clip.get_text().unwrap_or_default();
@@ -737,21 +1306,38 @@ async fn process_offer_internal(
                 let _ = std::fs::create_dir_all(&downloads);
                 let mut file_rx = remote_core::transfer::FileReceiver::new(downloads);
                 
-                loop {
+                'host_data_loop: loop {
                     tokio::select! {
-                        Some(bytes) = data_rx.recv() => {
+                        maybe = data_rx.recv() => {
+                            let Some(bytes) = maybe else {
+                                info!("Host data channel closed; ending data loop.");
+                                let _ = pc.close().await;
+                                break 'host_data_loop;
+                            };
                             if let Ok(packet) = bincode::deserialize::<DataPacket>(&bytes) {
                                 match packet {
                                     DataPacket::Input(event) => {
-                                        let _ = injector.inject_event(&event);
+                                        let allowed = match &event {
+                                            input::InputEvent::MouseMove { .. }
+                                            | input::InputEvent::MouseButton { .. }
+                                            | input::InputEvent::Scroll { .. } => data_permissions.mouse,
+                                            input::InputEvent::KeyPress { .. } => data_permissions.keyboard,
+                                        };
+                                        if allowed {
+                                            let _ = injector.inject_event(&event);
+                                        }
                                     }
                                     DataPacket::Clipboard(text) => {
-                                        clip.set_text(&text);
-                                        last_text = text;
+                                        if data_permissions.clipboard {
+                                            clip.set_text(&text);
+                                            last_text = text;
+                                        }
                                     }
                                     DataPacket::SwitchMonitor(index) => {
-                                        info!("Host received SwitchMonitor({})", index);
-                                        let _ = switch_tx.send(index as u32);
+                                        if data_permissions.screen {
+                                            info!("Host received SwitchMonitor({})", index);
+                                            let _ = switch_tx.send(index as u32);
+                                        }
                                     }
                                     DataPacket::Pong { ts_micros, .. } => {
                                         // Round-trip time = now - original send time.
@@ -770,36 +1356,63 @@ async fn process_offer_internal(
                                     }
                                     DataPacket::Disconnect => {
                                         info!("Host received Disconnect packet, closing session.");
+                                        CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
                                         let _ = pc.close().await;
-                                        break;
+                                        break 'host_data_loop;
                                     }
                                     DataPacket::ToggleAudio { muted } => {
-                                        info!("Host received ToggleAudio(muted={})", muted);
-                                        AUDIO_MUTED.store(muted, Ordering::Relaxed);
+                                        if data_permissions.audio {
+                                            info!("Host received ToggleAudio(muted={})", muted);
+                                            AUDIO_MUTED.store(muted, Ordering::Relaxed);
+                                        }
                                     }
                                     DataPacket::FileOffer { file_id, filename, size } => {
+                                        if !data_permissions.files {
+                                            let _ = file_rx.cancel_transfer(&file_id);
+                                            continue;
+                                        }
                                         info!("File offer: {} ({} bytes)", filename, size);
                                         if let Err(e) = file_rx.accept_offer(&file_id, &filename, size) {
                                             error!("Rejected file offer {}: {:?}", filename, e);
                                         }
                                     }
                                     DataPacket::FileChunk { file_id, seq, data, checksum } => {
+                                        if !data_permissions.files {
+                                            continue;
+                                        }
                                         if let Err(e) = file_rx.receive_chunk(&file_id, seq, &data, checksum) {
                                             error!("File chunk {} seq {} failed: {:?}", file_id, seq, e);
                                             file_rx.cancel_transfer(&file_id);
                                         }
                                     }
                                     DataPacket::FileComplete { file_id } => {
+                                        if !data_permissions.files {
+                                            continue;
+                                        }
                                         match file_rx.complete_transfer(&file_id) {
                                             Ok(_) => info!("File {} received successfully.", file_id),
                                             Err(e) => error!("File complete {} failed: {:?}", file_id, e),
                                         }
                                     }
                                     DataPacket::SetCodec { codec } => {
-                                        let c = if codec == "mjpeg" { 1 } else { 0 };
-                                        info!("Host received SetCodec({}) -> {}", codec, c);
-                                        VIDEO_CODEC.store(c, Ordering::Relaxed);
+                                        if data_permissions.screen {
+                                            let c = if codec == "mjpeg" { 1 } else { 0 };
+                                            info!("Host received SetCodec({}) -> {}", codec, c);
+                                            VIDEO_CODEC.store(c, Ordering::Relaxed);
+                                        }
                                     }
+                                    DataPacket::RequestMonitors => {
+                                        if data_permissions.screen {
+                                            if let Some(channel) = &dc {
+                                                let monitors = list_local_monitors();
+                                                let packet = DataPacket::MonitorList { monitors };
+                                                if let Ok(bytes) = bincode::serialize(&packet) {
+                                                    let _ = channel.send(&bytes.into()).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    DataPacket::MonitorList { .. } => { /* host does not expect this */ }
                                     DataPacket::Ping { .. } => { /* host doesn't expect pings */ }
                                 }
                             }
@@ -813,13 +1426,15 @@ async fn process_offer_internal(
                                     let _ = channel.send(&bytes.into()).await;
                                 }
                             }
-                            if let Some(text) = clip.get_text() {
-                                if text != last_text {
-                                    last_text = text.clone();
-                                    if let Some(channel) = &dc {
-                                        let packet = DataPacket::Clipboard(text);
-                                        if let Ok(bytes) = bincode::serialize(&packet) {
-                                            let _ = channel.send(&bytes.into()).await;
+                            if data_permissions.clipboard {
+                                if let Some(text) = clip.get_text() {
+                                    if text != last_text {
+                                        last_text = text.clone();
+                                        if let Some(channel) = &dc {
+                                            let packet = DataPacket::Clipboard(text);
+                                            if let Ok(bytes) = bincode::serialize(&packet) {
+                                                let _ = channel.send(&bytes.into()).await;
+                                            }
                                         }
                                     }
                                 }
@@ -898,6 +1513,9 @@ async fn process_offer_internal(
                                     break;
                                 }
                             }
+                        }
+                        if all_ok {
+                            FRAMES_SENT.fetch_add(1, Ordering::Relaxed);
                         }
                         if frame_id <= 3 && all_ok {
                             tracing::info!(
@@ -1152,25 +1770,64 @@ async fn process_offer_internal(
                 });
             }
 
-            let offer = webrtc::peer_connection::sdp::session_description::RTCSessionDescription::offer(sdp).unwrap();
-            if let Ok(_) = transport.peer_connection.set_remote_description(offer).await {
-                if let Ok(answer) = transport.peer_connection.create_answer(None).await {
-                    if let Ok(_) = transport.peer_connection.set_local_description(answer.clone()).await {
-                        c.send_sdp_answer(&session_id, &answer.sdp).await;
-                        
-                        *session.webrtc.write().await = Some(std::sync::Arc::new(transport));
-                        
-                        let mut pending_ice = session.pending_ice.write().await;
-                        if let Some(t) = session.webrtc.read().await.as_ref() {
-                            for ice in pending_ice.drain(..) {
-                                let _ = t.peer_connection.add_ice_candidate(ice).await;
-                            }
-                        }
-                    }
+            let offer = match webrtc::peer_connection::sdp::session_description::RTCSessionDescription::offer(sdp) {
+                Ok(o) => o,
+                Err(e) => {
+                    error!("Invalid remote SDP offer: {}", e);
+                    *session.active_client.write().await = None;
+                    *session.active_session_id.write().await = None;
+                    *session.active_since.write().await = None;
+                    return Err("Invalid remote SDP offer".into());
                 }
+            };
+            if let Err(e) = transport.peer_connection.set_remote_description(offer).await {
+                error!("set_remote_description failed: {}", e);
+                *session.active_client.write().await = None;
+                *session.active_session_id.write().await = None;
+                *session.active_since.write().await = None;
+                return Err("Failed to apply remote SDP offer".into());
             }
+            let answer = match transport.peer_connection.create_answer(None).await {
+                Ok(a) => a,
+                Err(e) => {
+                    error!("create_answer failed: {}", e);
+                    return Err("Failed to create SDP answer".into());
+                }
+            };
+            if let Err(e) = transport.peer_connection.set_local_description(answer.clone()).await {
+                error!("set_local_description failed: {}", e);
+                return Err("Failed to apply local SDP answer".into());
+            }
+
+            // Sign the host identity into the answer so the viewer can verify
+            // it is talking to the host whose public key it discovered.
+            let host_proof = {
+                let identity = app_handle.state::<remote_core::security::Identity>();
+                make_auth_proof(
+                    identity.inner(),
+                    "answer",
+                    &session_id,
+                    &local_device_name(),
+                    &local_platform(),
+                )
+            };
+            c.send_sdp_answer(&session_id, &answer.sdp, Some(&host_proof)).await;
+
+            let transport = std::sync::Arc::new(transport);
+            *session.webrtc.write().await = Some(transport.clone());
+
+            let pending: Vec<_> = session.pending_ice.write().await.drain(..).collect();
+            for ice in pending {
+                let _ = transport.peer_connection.add_ice_candidate(ice).await;
+            }
+            return Ok(());
         }
-    Ok(())
+
+    // Transport initialization failed: release any session state we set.
+    *session.active_client.write().await = None;
+    *session.active_session_id.write().await = None;
+    *session.active_since.write().await = None;
+    Err("Failed to initialize WebRTC transport".into())
 }
 
 #[tauri::command]
@@ -1201,8 +1858,341 @@ async fn terminate_host_session(session: tauri::State<'_, AppSession>) -> Result
         let _ = transport.peer_connection.close().await;
     }
     *session.pending_offer.write().await = None;
+    *session.active_client.write().await = None;
+    *session.active_session_id.write().await = None;
+    *session.active_since.write().await = None;
+    *session.disconnected_since.write().await = None;
+    *session.connection_state.write().await = "idle".to_string();
+    *session.expected_host_key.write().await = None;
+    AUDIO_MUTED.store(false, Ordering::Relaxed);
     session.pending_ice.write().await.clear();
     Ok(())
+}
+
+async fn cleanup_host_session(session: &AppSession) {
+    CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    AUDIO_MUTED.store(false, Ordering::Relaxed);
+    let transport = session.webrtc.write().await.take();
+    if let Some(transport) = transport {
+        let _ = transport.peer_connection.close().await;
+    }
+    *session.active_client.write().await = None;
+    *session.active_session_id.write().await = None;
+    *session.active_since.write().await = None;
+    *session.disconnected_since.write().await = None;
+    *session.connection_state.write().await = "idle".to_string();
+    session.pending_ice.write().await.clear();
+}
+
+async fn renegotiate_host_offer(
+    state: &AppSession,
+    client: &SignalingClient,
+    app_handle: &tauri::AppHandle,
+    session_id: &str,
+    sdp: String,
+) {
+    let transport = match state.webrtc.read().await.clone() {
+        Some(t) => t,
+        None => return,
+    };
+    let offer = match webrtc::peer_connection::sdp::session_description::RTCSessionDescription::offer(sdp) {
+        Ok(o) => o,
+        Err(e) => {
+            error!("Invalid renegotiation offer for {}: {}", session_id, e);
+            return;
+        }
+    };
+    if let Err(e) = transport.peer_connection.set_remote_description(offer).await {
+        error!("Renegotiation set_remote_description failed: {}", e);
+        return;
+    }
+    let answer = match transport.peer_connection.create_answer(None).await {
+        Ok(a) => a,
+        Err(e) => {
+            error!("Renegotiation create_answer failed: {}", e);
+            return;
+        }
+    };
+    if let Err(e) = transport.peer_connection.set_local_description(answer.clone()).await {
+        error!("Renegotiation set_local_description failed: {}", e);
+        return;
+    }
+    let host_proof = {
+        let identity = app_handle.state::<remote_core::security::Identity>();
+        make_auth_proof(
+            identity.inner(),
+            "answer",
+            session_id,
+            &local_device_name(),
+            &local_platform(),
+        )
+    };
+    client
+        .send_sdp_answer(session_id, &answer.sdp, Some(&host_proof))
+        .await;
+    info!("Host answered ICE restart/renegotiation for session {}", session_id);
+}
+
+async fn handle_signaling_event(
+    event: SignalingEvent,
+    app_handle: &tauri::AppHandle,
+    client: &SignalingClient,
+) {
+    match event {
+        SignalingEvent::SdpOffer {
+            session_id,
+            sdp,
+            viewer_address,
+            viewer_auth,
+            ..
+        } => {
+            let state_handle = app_handle.state::<AppSession>();
+            let state = state_handle.inner();
+
+            let Some(proof) = viewer_auth else {
+                warn!("Rejected SDP offer for {} without an authentication proof", session_id);
+                client
+                    .send_session_rejected(&session_id, Some("Missing authentication proof"))
+                    .await;
+                return;
+            };
+
+            let client_identity = match verify_and_track_offer(state, &session_id, &proof, viewer_address).await {
+                Ok(identity) => identity,
+                Err(reason) => {
+                    warn!("Rejected unauthenticated offer for {}: {}", session_id, reason);
+                    client
+                        .send_session_rejected(&session_id, Some("Authentication failed"))
+                        .await;
+                    return;
+                }
+            };
+
+            let active_sid = state.active_session_id.read().await.clone();
+            let has_transport = state.webrtc.read().await.is_some();
+
+            if has_transport {
+                if active_sid.as_deref() == Some(session_id.as_str()) {
+                    let same_peer = state
+                        .active_client
+                        .read()
+                        .await
+                        .as_ref()
+                        .map(|c| c.public_key.eq_ignore_ascii_case(&client_identity.public_key))
+                        .unwrap_or(false);
+                    if same_peer {
+                        renegotiate_host_offer(state, client, app_handle, &session_id, sdp).await;
+                        return;
+                    }
+                }
+                warn!("Rejecting offer for {}: host already has an active session", session_id);
+                client
+                    .send_session_rejected(&session_id, Some("Host is busy with another session"))
+                    .await;
+                return;
+            }
+
+            let is_auto = *state.auto_accept.read().await;
+            let is_trusted = state
+                .trusted_devices
+                .read()
+                .await
+                .contains_key(&client_identity.public_key.to_uppercase());
+
+            if is_auto && is_trusted {
+                info!(
+                    "Auto-accepting trusted device {} ({}) for session {}",
+                    client_identity.name, client_identity.device_id, session_id
+                );
+                let permissions = default_session_permissions();
+                if let Err(e) = process_offer_internal(
+                    state,
+                    client.clone(),
+                    session_id,
+                    sdp,
+                    Some(client_identity),
+                    permissions,
+                    app_handle.clone(),
+                )
+                .await
+                {
+                    error!("Auto-accept failed: {}", e);
+                }
+            } else {
+                if is_auto && !is_trusted {
+                    info!(
+                        "Auto-accept is enabled, but {} is not a trusted device; prompting host.",
+                        client_identity.name
+                    );
+                }
+                state.pending_ice.write().await.clear();
+                let old_session = {
+                    let mut pending = state.pending_offer.write().await;
+                    let old = pending
+                        .as_ref()
+                        .filter(|p| p.session_id != session_id)
+                        .map(|p| p.session_id.clone());
+                    *pending = Some(PendingOffer {
+                        session_id: session_id.clone(),
+                        sdp,
+                        client: client_identity,
+                    });
+                    old
+                };
+                if let Some(old_sid) = old_session {
+                    client
+                        .send_session_rejected(&old_sid, Some("Superseded by another connection request"))
+                        .await;
+                }
+                info!("Host awaiting approval for session {}", session_id);
+            }
+        }
+
+        SignalingEvent::SdpAnswer {
+            session_id,
+            sdp,
+            host_auth,
+        } => {
+            info!("Client received SDP Answer for session: {}", session_id);
+            let state_handle = app_handle.state::<AppSession>();
+            let state = state_handle.inner();
+
+            // Ignore stale answers for a previous/other session.
+            if state.active_session_id.read().await.as_deref() != Some(session_id.as_str()) {
+                return;
+            }
+
+            let expected_host = state.expected_host_key.read().await.clone();
+            if let Some(expected_key) = expected_host.filter(|k| !k.trim().is_empty()) {
+                let Some(proof) = host_auth else {
+                    warn!("Rejected SDP answer for {}: missing host authentication proof", session_id);
+                    *state.connection_state.write().await = "failed".to_string();
+                    let _ = app_handle.emit_all(
+                        "connection_state_changed",
+                        serde_json::json!({
+                            "state": "failed",
+                            "reason": "Host identity could not be verified"
+                        }),
+                    );
+                    return;
+                };
+                if let Err(reason) =
+                    validate_auth_proof(&proof, "answer", &session_id, Some(&expected_key))
+                {
+                    error!("Rejected SDP answer for {}: {}", session_id, reason);
+                    *state.connection_state.write().await = "failed".to_string();
+                    let _ = app_handle.emit_all(
+                        "connection_state_changed",
+                        serde_json::json!({
+                            "state": "failed",
+                            "reason": format!("Host authentication failed: {}", reason)
+                        }),
+                    );
+                    return;
+                }
+            }
+
+            let transport_opt = state.webrtc.read().await.clone();
+            if let Some(transport) = transport_opt {
+                let answer = match webrtc::peer_connection::sdp::session_description::RTCSessionDescription::answer(sdp) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        error!("Invalid SDP answer for {}: {}", session_id, e);
+                        return;
+                    }
+                };
+                if let Err(e) = transport.peer_connection.set_remote_description(answer).await {
+                    error!("Failed to apply SDP answer: {}", e);
+                }
+            }
+        }
+
+        SignalingEvent::IceCandidate {
+            session_id,
+            candidate,
+            sdp_mid,
+            sdp_m_line_index,
+        } => {
+            info!("Received remote ICE candidate");
+            let state_handle = app_handle.state::<AppSession>();
+            let state = state_handle.inner();
+            if let Some(active) = state.active_session_id.read().await.clone() {
+                if active != session_id {
+                    return;
+                }
+            }
+            let init = webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
+                candidate,
+                sdp_mid,
+                sdp_mline_index: sdp_m_line_index,
+                username_fragment: None,
+            };
+            let transport_opt = state.webrtc.read().await.clone();
+            if let Some(transport) = transport_opt {
+                let _ = transport.peer_connection.add_ice_candidate(init).await;
+            } else {
+                state.pending_ice.write().await.push(init);
+            }
+        }
+
+        SignalingEvent::SessionRejected { session_id, reason } => {
+            let state_handle = app_handle.state::<AppSession>();
+            let state = state_handle.inner();
+            if state.active_session_id.read().await.as_deref() == Some(session_id.as_str()) {
+                let message = reason
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "Connection request was rejected by the host".to_string());
+                info!("Viewer session {} rejected: {}", session_id, message);
+                let rejected_transport = state.webrtc.write().await.take();
+                if let Some(transport) = rejected_transport {
+                    let _ = transport.peer_connection.close().await;
+                }
+                *state.connection_state.write().await = "failed".to_string();
+                let _ = app_handle.emit_all(
+                    "connection_state_changed",
+                    serde_json::json!({ "state": "failed", "reason": message }),
+                );
+            }
+        }
+
+        SignalingEvent::PeerDisconnected { session_id, reason } => {
+            info!(
+                "Signaling peer disconnected for session {}: {}",
+                session_id,
+                reason.unwrap_or_else(|| "unknown".to_string())
+            );
+            // An active P2P media path can survive a signaling reconnect, so
+            // let real WebRTC state events drive the UI once connected.
+        }
+
+        SignalingEvent::ViewerLeft { session_id } => {
+            let state_handle = app_handle.state::<AppSession>();
+            let state = state_handle.inner();
+            let pending_matches = state
+                .pending_offer
+                .read()
+                .await
+                .as_ref()
+                .map(|p| p.session_id == session_id)
+                .unwrap_or(false);
+            if pending_matches {
+                info!("Pending viewer left session {}", session_id);
+                *state.pending_offer.write().await = None;
+                state.pending_ice.write().await.clear();
+            }
+            if state.active_session_id.read().await.as_deref() == Some(session_id.as_str()) {
+                // Keep an already-established P2P media path alive across a
+                // transient viewer signaling reconnect; real WebRTC state
+                // events (and the Disconnect packet) handle true teardown.
+                info!(
+                    "Active viewer disconnected from signaling for session {}; keeping P2P session until WebRTC fails",
+                    session_id
+                );
+            }
+        }
+
+        _ => {}
+    }
 }
 
 fn main() {
@@ -1253,14 +2243,28 @@ fn main() {
                 std::fs::create_dir_all(&app_data_dir).expect("Failed to create app data directory");
             }
             
-            let identity = remote_core::security::Identity::load_or_generate(app_data_dir);
-            let device_id_hex = hex::encode(identity.verifying_key.to_bytes()).to_uppercase();
+            let identity = remote_core::security::Identity::load_or_generate(app_data_dir.clone());
+            let public_key_hex = identity.public_key_hex();
+            let device_id_short = identity.short_device_id();
+            let device_name = local_device_name();
+            let platform = local_platform();
+            let trusted_devices = load_trusted_devices(&app_data_dir);
             app.manage(identity);
             app.manage(AppSession { 
                 webrtc: tokio::sync::RwLock::new(None),
                 pending_offer: tokio::sync::RwLock::new(None),
                 pending_ice: tokio::sync::RwLock::new(Vec::new()),
+                active_client: tokio::sync::RwLock::new(None),
                 auto_accept: tokio::sync::RwLock::new(false),
+                permissions: tokio::sync::RwLock::new(default_session_permissions()),
+                active_session_id: tokio::sync::RwLock::new(None),
+                active_since: tokio::sync::RwLock::new(None),
+                disconnected_since: tokio::sync::RwLock::new(None),
+                connection_state: tokio::sync::RwLock::new("idle".to_string()),
+                expected_host_key: tokio::sync::RwLock::new(None),
+                seen_nonces: tokio::sync::Mutex::new(HashMap::new()),
+                trusted_devices: tokio::sync::RwLock::new(trusted_devices),
+                data_dir: app_data_dir,
             });
             // Manage the signaling state up front (as None) so commands never
             // panic on unmanaged state before the connect task completes.
@@ -1276,6 +2280,8 @@ fn main() {
                     let total_bits = (sent + recv) * 8;
                     let kbps = total_bits / 1000;
                     CURRENT_BITRATE.store(kbps, Ordering::Relaxed);
+                    let frames = FRAMES_SENT.swap(0, Ordering::Relaxed);
+                    CURRENT_FPS.store(frames, Ordering::Relaxed);
 
                     // CURRENT_LATENCY is now populated by the real ping/pong RTT
                     // probe in the host data loop (DataPacket::Ping/Pong), not a
@@ -1283,7 +2289,7 @@ fn main() {
                 }
             });
             
-            // Start Signaling Client in background.
+            // Start Signaling Client in background with automatic reconnect.
             //
             // The signaling endpoint can be overridden at runtime via the
             // REMOTE_CONTROL_SIGNALING_URL environment variable. This keeps the
@@ -1291,66 +2297,61 @@ fn main() {
             // allowing self-hosted / LAN signaling servers for private testing.
             let signaling_url = std::env::var("REMOTE_CONTROL_SIGNALING_URL")
                 .unwrap_or_else(|_| "wss://remote-control-y1jb.onrender.com".to_string());
-            let app_handle = app.handle();
+            let app_handle: tauri::AppHandle = app.handle().clone();
             let signaling_state_bg = signaling_state.clone();
             tauri::async_runtime::spawn(async move {
-                match networking::signaling::SignalingClient::connect(&signaling_url, &device_id_hex).await {
-                    Ok(client) => {
-                        info!("Connected to signaling server as {}", device_id_hex);
-                        
-                        let mut events_rx = client.subscribe_events();
-                        let client_clone = client.clone();
-                        let app_handle_clone = app_handle.clone();
-                        
-                        tauri::async_runtime::spawn(async move {
-                            while let Ok(event) = events_rx.recv().await {
-                                match event {
-                                    networking::signaling::SignalingEvent::SdpOffer { session_id, sdp } => {
-                                        info!("Host received SDP Offer for session: {}", session_id);
-                                        let state = app_handle_clone.state::<AppSession>();
-                                        let is_auto = *state.auto_accept.read().await;
-                                        if is_auto {
-                                            info!("Auto-accepting connection request...");
-                                            let c = client_clone.clone();
-                                            let _ = process_offer_internal(state.inner(), c, session_id, sdp).await;
-                                        } else {
-                                            *state.pending_offer.write().await = Some((session_id, sdp));
-                                        }
+                let mut backoff_secs: u64 = 2;
+                let mut resume_session_id: Option<String> = None;
+                loop {
+                    match networking::signaling::SignalingClient::connect(
+                        &signaling_url,
+                        &device_id_short,
+                        &device_name,
+                        &platform,
+                        &public_key_hex,
+                        resume_session_id.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(client) => {
+                            info!("Connected to signaling server as {} ({})", device_id_short, device_name);
+                            backoff_secs = 2;
+                            *signaling_state_bg.write().await = Some(client.clone());
+
+                            let mut events_rx = client.subscribe_events();
+                            loop {
+                                match events_rx.recv().await {
+                                    Ok(SignalingEvent::Disconnected) => {
+                                        info!("Signaling connection closed.");
+                                        break;
                                     }
-                                    networking::signaling::SignalingEvent::SdpAnswer { session_id, sdp } => {
-                                        info!("Client received SDP Answer for session: {}", session_id);
-                                        let transport_opt = app_handle_clone.state::<AppSession>().webrtc.read().await.clone();
-                                        if let Some(transport) = transport_opt {
-                                            let answer = webrtc::peer_connection::sdp::session_description::RTCSessionDescription::answer(sdp).unwrap();
-                                            let _ = transport.peer_connection.set_remote_description(answer).await;
-                                        }
+                                    Ok(SignalingEvent::HostRegistered { session_id }) => {
+                                        info!("Registered host signaling session {}", session_id);
+                                        resume_session_id = Some(session_id);
                                     }
-                                    networking::signaling::SignalingEvent::IceCandidate { session_id: _, candidate, sdp_mid, sdp_m_line_index } => {
-                                        info!("Received remote ICE candidate");
-                                        let transport_opt = app_handle_clone.state::<AppSession>().webrtc.read().await.clone();
-                                        let init = webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
-                                            candidate,
-                                            sdp_mid,
-                                            sdp_mline_index: sdp_m_line_index,
-                                            username_fragment: None,
-                                        };
-                                        if let Some(transport) = transport_opt {
-                                            let _ = transport.peer_connection.add_ice_candidate(init).await;
-                                        } else {
-                                            app_handle_clone.state::<AppSession>().pending_ice.write().await.push(init);
-                                        }
+                                    Ok(event) => {
+                                        handle_signaling_event(event, &app_handle, &client).await;
                                     }
-                                    _ => {}
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        warn!("Signaling event receiver lagged; skipped {} events", skipped);
+                                        continue;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                 }
                             }
-                        });
-
-                        *signaling_state_bg.write().await = Some(client);
+                            *signaling_state_bg.write().await = None;
+                            info!("Signaling disconnected; reconnecting in {}s...", backoff_secs);
+                        }
+                        Err(e) => {
+                            error!(
+                                "Failed to connect to signaling server: {} (retrying in {}s)",
+                                e, backoff_secs
+                            );
+                            *signaling_state_bg.write().await = None;
+                        }
                     }
-                    Err(e) => {
-                        error!("Failed to connect to signaling server: {}", e);
-                        // Leave the managed state as None; commands handle it.
-                    }
+                    tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(30);
                 }
             });
             
@@ -1361,6 +2362,11 @@ fn main() {
             get_diagnostics,
             report_decode_latency,
             connect_to_device,
+            request_monitors,
+            sync_clipboard,
+            get_connection_state,
+            get_trusted_devices,
+            remove_trusted_device,
             switch_monitor,
             send_input_event,
             toggle_audio,

@@ -23,12 +23,19 @@ pub enum MessagePayload {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Permissions {
+    #[serde(default)]
     pub screen: bool,
+    #[serde(default)]
     pub mouse: bool,
+    #[serde(default)]
     pub keyboard: bool,
+    #[serde(default)]
     pub clipboard: bool,
+    #[serde(default)]
     pub files: bool,
+    #[serde(default)]
     pub audio: bool,
+    #[serde(default)]
     pub terminal: bool,
 }
 

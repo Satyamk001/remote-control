@@ -7,6 +7,11 @@ export interface BaseMessage {
 export interface RegisterHostMessage extends BaseMessage {
     type: 'register_host';
     deviceId: string;
+    name?: string;
+    platform?: string;
+    publicKey?: string;
+    /** Optional previously issued session ID so a reconnecting host keeps a stable signaling route. */
+    sessionId?: string;
 }
 
 export interface GetHostsMessage extends BaseMessage {
@@ -15,7 +20,7 @@ export interface GetHostsMessage extends BaseMessage {
 
 export interface HostsListMessage extends BaseMessage {
     type: 'hosts_list';
-    hosts: Array<{ sessionId: string; deviceId: string }>;
+    hosts: Array<{ sessionId: string; deviceId: string; name?: string; platform?: string; publicKey?: string }>;
 }
 
 export interface HostRegisteredMessage extends BaseMessage {
@@ -26,18 +31,28 @@ export interface HostRegisteredMessage extends BaseMessage {
 export interface JoinSessionMessage extends BaseMessage {
     type: 'join_session';
     sessionId: string;
+    deviceId?: string;
+    name?: string;
+    platform?: string;
+    publicKey?: string;
 }
 
 export interface SdpOfferMessage extends BaseMessage {
     type: 'sdp_offer';
     sessionId: string;
     sdp: string;
+    viewerName?: string;
+    viewerDeviceId?: string;
+    viewerPlatform?: string;
+    viewerAddress?: string;
+    viewerAuth?: unknown;
 }
 
 export interface SdpAnswerMessage extends BaseMessage {
     type: 'sdp_answer';
     sessionId: string;
     sdp: string;
+    hostAuth?: unknown;
 }
 
 export interface IceCandidateMessage extends BaseMessage {
@@ -46,6 +61,12 @@ export interface IceCandidateMessage extends BaseMessage {
     candidate: string;
     sdpMid: string | null;
     sdpMLineIndex: number | null;
+}
+
+export interface SessionRejectedMessage extends BaseMessage {
+    type: 'session_rejected';
+    sessionId: string;
+    reason?: string;
 }
 
 export interface ErrorMessage extends BaseMessage {
@@ -60,6 +81,7 @@ export type SignalingMessage =
     | SdpOfferMessage 
     | SdpAnswerMessage 
     | IceCandidateMessage 
+    | SessionRejectedMessage
     | ErrorMessage
     | GetHostsMessage
     | HostsListMessage;

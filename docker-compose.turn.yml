@@ -1,18 +1,40 @@
 version: '3.8'
 
+# Self-hosted TURN relay for WebRTC fallback when both peers are behind
+# symmetric NATs. Credentials are required from the environment — never commit
+# production credentials here.
+#
+#   TURN_USER=rcuser TURN_PASS='long-random-secret' \
+#   TURN_REALM=relay.example.com docker compose -f docker-compose.turn.yml up -d
+#
+# Then point the desktop clients at it:
+#   REMOTE_CONTROL_TURN_URL=turn:relay.example.com:3478
+#   REMOTE_CONTROL_TURN_USER=rcuser
+#   REMOTE_CONTROL_TURN_PASS=long-random-secret
+#
+# For internet-facing production use, put coturn behind TLS (turns: on 5349)
+# with a real certificate and open UDP/TCP 3478 and the relay port range.
 services:
   coturn:
     image: coturn/coturn:latest
     container_name: coturn_server
-    network_mode: "host" # Use host networking for TURN/STUN UDP relays
+    restart: unless-stopped
+    network_mode: "host"
     command: >
       -n
       --log-file=stdout
       --min-port=49152
       --max-port=65535
-      --realm=remote-control.local
-      --user=testuser:testpassword
+      --realm=${TURN_REALM:-remote-control.local}
+      --lt-cred-mech
+      --user=${TURN_USER:?Set TURN_USER in the environment}
+      --pass=${TURN_PASS:?Set TURN_PASS in the environment}
+      --fingerprint
+      --no-cli
+      --no-multicast-peers
+      --denied-peer-ip=0.0.0.0-0.255.255.255
+      --denied-peer-ip=127.0.0.0-127.255.255.255
+      --denied-peer-ip=169.254.0.0-169.254.255.255
       --no-tls
       --no-dtls
       --listening-port=3478
-    restart: unless-stopped

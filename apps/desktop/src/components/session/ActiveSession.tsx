@@ -15,6 +15,7 @@ import {
   Upload
 } from "lucide-react";
 import { invoke, listen } from "@/lib/ipc";
+import { formatDeviceId } from "@/lib/device";
 import { BouncingLoader } from "../ui/bouncing-loader";
 import { motion, AnimatePresence } from "framer-motion";
 
@@ -31,9 +32,11 @@ export function ActiveSession({
 }) {
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [connectionState, setConnectionState] = useState<"connected" | "reconnecting" | "failed" | "ended">("connected");
+  const [failureReason, setFailureReason] = useState<string>("");
   const [isAudioMuted, setIsAudioMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [monitorIndex, setMonitorIndex] = useState(0);
+  const [monitors, setMonitors] = useState<string[]>([]);
   const [showToolbar, setShowToolbar] = useState(true);
   const [clipboardCopied, setClipboardCopied] = useState(false);
   // Visible diagnostic of the video decode pipeline so a black canvas is
@@ -63,6 +66,26 @@ export function ActiveSession({
     const t = setTimeout(() => onDisconnect(), 2500);
     return () => clearTimeout(t);
   }, [connectionState]);
+
+  // Discover the host's real monitor list and keep it fresh.
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen<{ monitors: string[] }>("monitors_changed", (event: any) => {
+      const list = event.payload?.monitors;
+      if (active && Array.isArray(list) && list.length > 0) {
+        setMonitors(list);
+        setMonitorIndex((idx) => (idx >= list.length ? 0 : idx));
+      }
+    });
+    const request = () => invoke("request_monitors").catch(() => {});
+    request();
+    const interval = setInterval(request, 1500);
+    return () => {
+      active = false;
+      clearInterval(interval);
+      unlisten.then((f) => f());
+    };
+  }, []);
 
   // Probe real H.264 decodability (not just API presence), then tell the host
   // which codec to produce.
@@ -520,9 +543,25 @@ export function ActiveSession({
 
   // Listen for WebRTC state and bind input capture
   useEffect(() => {
+    // Hydrate initial state in case a rejection/failure fired before this
+    // component mounted.
+    invoke<string>("get_connection_state")
+      .then((state) => {
+        if (state === "connected" || state === "reconnecting" || state === "failed" || state === "ended") {
+          setConnectionState(state);
+        }
+      })
+      .catch(() => {});
+
     const unlisten = listen("connection_state_changed", (event: any) => {
       const state = event.payload?.state;
-      if (state) setConnectionState(state);
+      if (state === "connected" || state === "reconnecting" || state === "failed" || state === "ended") {
+        setConnectionState(state);
+        if (state === "connected") setFailureReason("");
+      }
+      if (typeof event.payload?.reason === "string") {
+        setFailureReason(event.payload.reason);
+      }
     });
 
     // Only forward input that happens over the remote video surface — never
@@ -616,7 +655,8 @@ export function ActiveSession({
   }, []);
 
   const handleSwitchMonitor = () => {
-    const nextIndex = monitorIndex === 0 ? 1 : 0;
+    const count = Math.max(monitors.length, 1);
+    const nextIndex = (monitorIndex + 1) % count;
     setMonitorIndex(nextIndex);
     invoke("switch_monitor", { index: nextIndex }).catch(console.error);
   };
@@ -685,7 +725,7 @@ export function ActiveSession({
         <canvas
           ref={canvasRef}
           className="w-full h-full object-contain pointer-events-none"
-          aria-label={`Video Stream from ${deviceId}`}
+          aria-label={`Video Stream from ${formatDeviceId(deviceId)}`}
         />
       </div>
 
@@ -756,7 +796,7 @@ export function ActiveSession({
                 <p className="text-xs text-muted-foreground mt-2">
                   {connectionState === "ended"
                     ? "The host ended the session. Returning to your devices…"
-                    : `The connection to ${deviceId.substring(0, 12)}… could not be maintained.`}
+                    : failureReason || `The connection to ${formatDeviceId(deviceId)} could not be maintained.`}
                 </p>
               </div>
               <div className="flex gap-3">
@@ -800,7 +840,7 @@ export function ActiveSession({
               size="icon" 
               className="text-foreground hover:bg-secondary rounded-full h-9 w-9 relative"
               onClick={handleSwitchMonitor} 
-              title={`Switch Display (Current: Display ${monitorIndex + 1})`}
+              title={`Switch Display (Current: ${monitors[monitorIndex] || `Display ${monitorIndex + 1}`})`}
             >
               <Monitor className="h-4 w-4" />
               <span className="absolute -top-1 -right-1 text-[9px] font-bold bg-primary text-primary-foreground rounded-full w-4 h-4 flex items-center justify-center">

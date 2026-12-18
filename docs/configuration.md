@@ -48,5 +48,26 @@ cd apps/signaling-server
 PORT=8081 npm start
 ```
 
-A `coturn` TURN server is also provided via `docker-compose.turn.yml` for local
-relay testing.
+A `coturn` TURN server template is also provided via `docker-compose.turn.yml`
+for relay fallback. Credentials are mandatory environment variables:
+
+```bash
+TURN_USER=rcuser TURN_PASS='long-random-secret' TURN_REALM=relay.example.com \
+  docker compose -f docker-compose.turn.yml up -d
+```
+
+On Windows (PowerShell), set the variables first with `$env:TURN_USER`,
+`$env:TURN_PASS`, and `$env:TURN_REALM`, then run `docker compose -f
+docker-compose.turn.yml up -d`. For internet-facing deployments, terminate TURN
+over TLS (`turns:` on port 5349) with a real certificate and open UDP/TCP 3478
+plus the relay port range (49152–65535).
+
+## Security note (device authentication)
+
+Desktop peers exchange signed Ed25519 handshake proofs (`viewerAuth` on SDP
+offers, `hostAuth` on SDP answers). The host rejects offers with missing,
+stale, replayed, or invalid signatures, and viewers verify the host's public
+key from the hosts list before accepting an answer. Trusted unattended access
+only auto-accepts devices explicitly remembered by the host; trusted keys are
+stored in `trusted_devices.json` in the app data directory (`identity.key`
+holds the private key and is never transmitted).

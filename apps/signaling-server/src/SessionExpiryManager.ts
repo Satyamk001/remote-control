@@ -25,10 +25,19 @@ export class SessionExpiryManager {
         const sessions = this.sessionManager.getAllSessions();
         
         for (const [id, session] of sessions.entries()) {
-            if (now - session.createdAt > this.expiryThresholdMs) {
-                this.sessionManager.removeSession(id);
-                // In a real app we might disconnect the websockets too, 
-                // but for now just drop the session.
+            // A live signaling connection keeps its session valid regardless of
+            // age (long P2P sessions must not disappear from discovery after an
+            // hour). Detached sessions (host reconnecting) expire after a short
+            // grace window; other abandoned sessions use the normal threshold.
+            const hostConnection = this.connectionManager.getConnection(session.hostId);
+            if (!hostConnection) {
+                if (session.detachedAt !== undefined) {
+                    if (now - session.detachedAt > 60_000) {
+                        this.sessionManager.removeSession(id);
+                    }
+                } else if (now - session.createdAt > this.expiryThresholdMs) {
+                    this.sessionManager.removeSession(id);
+                }
             }
         }
     }
