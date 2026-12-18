@@ -1556,7 +1556,7 @@ async fn process_offer_internal(
                                         Box::new(video::jpeg::JpegEncoder::new(70))
                                     } else {
                                         match video::h264::H264Encoder::new() {
-                                            Ok(e) => { tracing::info!("Video encoder: H.264."); Box::new(e) }
+                                            Ok(e) => { tracing::info!("Video encoder: H.264 (hardware MFT when available, OpenH264 fallback)."); Box::new(e) }
                                             Err(e) => {
                                                 tracing::error!("H264 init failed ({}); using MJPEG.", e);
                                                 Box::new(video::jpeg::JpegEncoder::new(70))

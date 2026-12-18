@@ -1,7 +1,15 @@
+/// Hardware encoder MFTs may limit the number of concurrent sessions, so
+/// Windows tests that activate one serialize on this lock.
+#[cfg(all(test, windows))]
+pub(crate) static HARDWARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub mod error;
 pub mod packetizer;
 pub mod encoder;
 pub mod h264;
+mod h264_util;
+#[cfg(windows)]
+pub mod h264_mf;
 pub mod jpeg;
 pub mod decoder;
 pub mod renderer;

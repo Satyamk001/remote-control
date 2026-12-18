@@ -16,6 +16,27 @@ Set these in the environment that launches the `.exe`.
 | `REMOTE_CONTROL_TURN_URL` | *(unset — TURN disabled)* | TURN relay URL for symmetric-NAT fallback, e.g. `turn:relay.example.com:3478`. TURN is only added to the ICE config when this is set. |
 | `REMOTE_CONTROL_TURN_USER` | *(empty)* | TURN username (required if `REMOTE_CONTROL_TURN_URL` is set). |
 | `REMOTE_CONTROL_TURN_PASS` | *(empty)* | TURN credential/password. |
+| `REMOTE_CONTROL_DISABLE_HARDWARE_ENCODER` | *(unset — hardware enabled)* | Set to `1`, `true`, `yes`, or `on` to skip Windows Media Foundation hardware H.264 encoder MFTs and force the OpenH264 software encoder. |
+
+### Hardware H.264 encoding (host)
+
+On Windows hosts, the encoder first looks for a hardware H.264 encoder MFT
+(Intel Quick Sync, NVIDIA NVENC, or AMD AMF) through Media Foundation. Frames
+are converted from captured BGRA/RGBA to NV12 on the CPU and sent to the MFT in
+low-latency CBR mode with no B-frames; output is normalized to Annex-B H.264
+with SPS/PPS before IDR frames so the existing WebCodecs viewer pipeline is
+unchanged. If no hardware MFT is available, the current dimensions are rejected,
+the encoder reports an error, or encoding times out, the host automatically
+falls back to OpenH264 for that capture. On resolution changes (for example,
+monitor switching) a fresh hardware encoder is created and the new resolution
+starts with a keyframe.
+
+The nominal hardware target is CBR at `pixels * fps / 12` bits per second,
+clamped to 1–16 Mbps (about 10.4 Mbps for 1920x1080 at 60 fps), with a forced
+keyframe every second. Set `REMOTE_CONTROL_DISABLE_HARDWARE_ENCODER=1` when
+troubleshooting a GPU driver or when deterministic software encoding is
+required. Hardware acceleration is only used on Windows; other targets always
+use OpenH264.
 
 ### Example: fully self-hosted LAN test
 

@@ -44,9 +44,23 @@ mocked. These are being replaced with real implementations:
   `REMOTE_CONTROL_TURN_URL` / `_USER` / `_PASS`). See `docs/configuration.md`.
   Previously the TURN relay was hardcoded to `127.0.0.1` with test creds.
 - **Real H.264 video** (DONE): `crates/video/src/h264.rs` encodes DXGI BGRA
-  frames to Annex-B H.264 via OpenH264; the host streams length+keyframe-flag
-  framed access units; the viewer decodes with the WebCodecs `VideoDecoder` to a
-  canvas. Replaced the JPEG/MJPEG shortcut. Verified via WSL cross-compile.
+  frames to Annex-B H.264; the host streams length+keyframe-flag framed access
+  units; the viewer decodes with the WebCodecs `VideoDecoder` to a canvas.
+  Replaced the JPEG/MJPEG shortcut.
+- **Hardware video encoding** (DONE): `crates/video/src/h264_mf.rs` uses
+  Windows Media Foundation hardware H.264 encoder MFTs (Intel Quick Sync,
+  NVIDIA NVENC, AMD AMF) through `MFTEnumEx` with asynchronous MFT event
+  handling, NV12 conversion, low-latency CBR, no B-frames, forced IDR keyframes,
+  and Annex-B/SPS/PPS normalization. `H264Encoder` prefers hardware per
+  resolution and automatically falls back to OpenH264 on initialization,
+  runtime failure, or when `REMOTE_CONTROL_DISABLE_HARDWARE_ENCODER` is set.
+  Verified on this machine's Intel UHD Graphics 770 Quick Sync MFT: 16 encoder
+  and utility tests pass, including real 640x360 and 1920x1080 hardware encodes
+  decoded by OpenH264, forced mid-stream keyframes, resolution-change
+  reinitialization, and automatic fallback for unsupported tiny frames. A
+  release-build 1920x1080 loopback benchmark averaged about 13 ms/frame
+  (including CPU NV12 conversion), leaving headroom within the 16.7 ms 60 fps
+  budget on this machine.
 - **Adaptive bitrate + real RTT** (DONE): app-level ping/pong over the data
   channel measures real RTT (EWMA-smoothed) and drives an adaptive capture
   frame-rate; the previous fake latency value is removed.
@@ -88,21 +102,21 @@ mocked. These are being replaced with real implementations:
 
 ## Remaining Work Toward the Goal (1080p low-latency workstation)
 
-- **Hardware video encode**: the `video` crate's `HardwareVideoEncoder` is still
-  a stub; real NVENC/QuickSync via Media Foundation would cut encode latency and
-  CPU for the 1080p/60 target. Software OpenH264 is the current path.
-- **Real-hardware verification**: all of the above is verified only to compile
-  (WSL cross-compile) and type-check. It has NOT been run on real Windows
-  hardware with two peers. Runtime verification of H.264 decode in WebView2,
-  audio format/sync, and file integrity is the next required step.
+- **Real-hardware verification**: the hardware encoder and H.264 stream have
+  been verified in isolation on this machine's Quick Sync MFT, including
+  OpenH264 decode of real hardware frames. A full two-peer Windows session has
+  NOT yet been run. Runtime verification of WebView2 H.264 decode, hardware
+  encode under live capture, audio format/sync, monitor switching, and file
+  integrity is the next required step.
 - **Known robustness gaps**: audio format header relies on send/connect ordering
   (no explicit handshake); file upload passes the whole buffer through IPC.
 
 ## Current Focus
 
 End-to-end smoke test on real Windows hardware (host + viewer + signaling):
-verify H.264 render, input, audio, clipboard, and file transfer actually work
-over LAN, then internet (Machine 3). Then hardware video encode.
+verify hardware H.264 encode and WebView2 render, input, audio, clipboard,
+monitor switching, and file transfer actually work over LAN, then internet
+(Machine 3).
 
 ## Known Issues / Limitations
 
