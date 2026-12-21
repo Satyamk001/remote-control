@@ -20,6 +20,10 @@ impl JpegEncoder {
 }
 
 impl VideoEncoder for JpegEncoder {
+    fn codec_name(&self) -> String {
+        "MJPEG".to_string()
+    }
+
     fn encode(&mut self, frame: &Frame) -> Result<EncodedFrame, VideoError> {
         let w = frame.width as usize;
         let h = frame.height as usize;

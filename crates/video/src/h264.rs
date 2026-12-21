@@ -101,6 +101,17 @@ impl H264Encoder {
     /// Name of the Media Foundation hardware encoder MFT currently in use, if
     /// any. `None` means the OpenH264 software path is active (or hardware is
     /// still waiting for the first frame's dimensions).
+    /// Human-readable label for the encoder currently backing this instance.
+    pub fn codec_label(&self) -> String {
+        if let Some(name) = self.hardware_encoder_name() {
+            return format!("H.264 ({})", name);
+        }
+        if self.software.is_some() {
+            return "H.264 (OpenH264)".to_string();
+        }
+        "H.264 (initializing hardware)".to_string()
+    }
+
     pub fn hardware_encoder_name(&self) -> Option<&str> {
         #[cfg(windows)]
         {
@@ -172,6 +183,10 @@ impl H264Encoder {
 }
 
 impl VideoEncoder for H264Encoder {
+    fn codec_name(&self) -> String {
+        self.codec_label()
+    }
+
     fn encode(&mut self, frame: &Frame) -> Result<EncodedFrame, VideoError> {
         Self::validate_frame(frame)?;
 

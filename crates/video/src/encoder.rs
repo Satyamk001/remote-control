@@ -26,6 +26,10 @@ impl VideoEncoder for HardwareVideoEncoder {
     fn encode(&mut self, frame: &Frame) -> Result<EncodedFrame, VideoError> {
         self.inner.encode(frame)
     }
+
+    fn codec_name(&self) -> String {
+        self.inner.codec_label()
+    }
 }
 
 /// Explicit OpenH264 software encoder (no hardware probe).
@@ -44,6 +48,10 @@ impl SoftwareVideoEncoder {
 impl VideoEncoder for SoftwareVideoEncoder {
     fn encode(&mut self, frame: &Frame) -> Result<EncodedFrame, VideoError> {
         self.inner.encode(frame)
+    }
+
+    fn codec_name(&self) -> String {
+        self.inner.codec_label()
     }
 }
 

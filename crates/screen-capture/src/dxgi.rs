@@ -7,10 +7,16 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_FLAG, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTPUT_DESC, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    SRCCOPY,
 };
 
 pub struct WindowsScreenCapture {
@@ -22,6 +28,11 @@ pub struct WindowsScreenCapture {
     output_index: u32,
     /// Reusable CPU-readable staging texture, (re)created when the frame size changes.
     staging: Option<ID3D11Texture2D>,
+    /// Desktop coordinates of the captured output (left, top, width, height),
+    /// used by the GDI fallback that produces the first frame on a static desktop.
+    monitor_rect: (i32, i32, i32, i32),
+    /// Whether DXGI has delivered at least one real frame for this duplication.
+    has_frame: bool,
 }
 
 impl WindowsScreenCapture {
@@ -60,6 +71,17 @@ impl WindowsScreenCapture {
             let dxgi_output: IDXGIOutput = dxgi_adapter
                 .EnumOutputs(output_index)
                 .map_err(|e| CaptureError::InitFailed(e.to_string()))?;
+            let mut output_desc = DXGI_OUTPUT_DESC::default();
+            dxgi_output
+                .GetDesc(&mut output_desc)
+                .map_err(|e| CaptureError::InitFailed(e.to_string()))?;
+            let rect = output_desc.DesktopCoordinates;
+            let monitor_rect = (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
             let dxgi_output1: IDXGIOutput1 = dxgi_output
                 .cast()
                 .map_err(|e| CaptureError::InitFailed(e.to_string()))?;
@@ -83,6 +105,8 @@ impl WindowsScreenCapture {
                 height,
                 output_index,
                 staging: None,
+                monitor_rect,
+                has_frame: false,
             })
         }
     }
@@ -167,6 +191,86 @@ impl WindowsScreenCapture {
         }
         Ok(())
     }
+
+    /// Grab a one-shot desktop snapshot with GDI. DXGI Desktop Duplication only
+    /// delivers frames when the desktop changes, so a session started on an
+    /// already-idle desktop would otherwise never produce an initial frame.
+    /// Once this seeds the pipeline, normal DXGI updates take over.
+    unsafe fn capture_gdi(&self) -> Result<Frame, CaptureError> {
+        let (left, top, mw, mh) = self.monitor_rect;
+        let width = if mw > 0 { mw } else { self.width as i32 };
+        let height = if mh > 0 { mh } else { self.height as i32 };
+        if width <= 0 || height <= 0 {
+            return Err(CaptureError::PlatformError("invalid monitor rect".into()));
+        }
+
+        let screen_dc = GetDC(HWND(0));
+        if screen_dc.is_invalid() {
+            return Err(CaptureError::PlatformError("GetDC(NULL) failed".into()));
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND(0), screen_dc);
+            return Err(CaptureError::PlatformError("CreateCompatibleDC failed".into()));
+        }
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        if bitmap.is_invalid() {
+            DeleteDC(mem_dc);
+            ReleaseDC(HWND(0), screen_dc);
+            return Err(CaptureError::PlatformError(
+                "CreateCompatibleBitmap failed".into(),
+            ));
+        }
+        let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+        let blt = BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY);
+        // GetDIBits requires the bitmap not to be selected into a DC.
+        SelectObject(mem_dc, old);
+
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let copy_ok = if blt.is_ok() {
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height; // top-down rows
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let lines = GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height as u32,
+                Some(data.as_mut_ptr() as *mut std::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            lines == height
+        } else {
+            false
+        };
+
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND(0), screen_dc);
+
+        if !copy_ok {
+            return Err(CaptureError::PlatformError(
+                "GDI desktop snapshot failed".into(),
+            ));
+        }
+
+        Ok(Frame {
+            data,
+            width: width as u32,
+            height: height as u32,
+            pixel_format: PixelFormat::Bgra8,
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+            monitor_id: self.output_index,
+        })
+    }
 }
 
 impl ScreenCapture for WindowsScreenCapture {
@@ -180,6 +284,7 @@ impl ScreenCapture for WindowsScreenCapture {
                 .AcquireNextFrame(250, &mut frame_info, &mut resource)
             {
                 Ok(_) => {
+                    self.has_frame = true;
                     // Wrap the acquired frame so we always release it, even on early return.
                     let result = (|| {
                         let resource = resource
@@ -257,8 +362,16 @@ impl ScreenCapture for WindowsScreenCapture {
                 }
                 Err(e) => {
                     if e.code().0 == 0x887A0027u32 as i32 {
-                        // DXGI_ERROR_WAIT_TIMEOUT
-                        Err(CaptureError::Timeout)
+                        // DXGI_ERROR_WAIT_TIMEOUT. On a static desktop no frame
+                        // was ever delivered, so seed the stream with a GDI
+                        // snapshot instead of leaving the viewer black forever.
+                        if !self.has_frame {
+                            let frame = self.capture_gdi()?;
+                            self.has_frame = true;
+                            Ok(frame)
+                        } else {
+                            Err(CaptureError::Timeout)
+                        }
                     } else if e.code().0 == 0x887A0026u32 as i32 {
                         // DXGI_ERROR_ACCESS_LOST
                         Err(CaptureError::DisplayChanged)
@@ -300,6 +413,8 @@ impl ScreenCapture for WindowsScreenCapture {
         self.width = new_capture.width;
         self.height = new_capture.height;
         self.output_index = id;
+        self.monitor_rect = new_capture.monitor_rect;
+        self.has_frame = false;
         // Force staging texture to be recreated for the new monitor.
         self.staging = None;
         Ok(())

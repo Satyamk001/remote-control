@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tauri::Manager;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::collections::HashMap;
 
 static BYTES_SENT: AtomicUsize = AtomicUsize::new(0);
@@ -38,6 +39,80 @@ static CAPTURE_GENERATION: AtomicUsize = AtomicUsize::new(0);
 /// Viewer-selected video codec: 0 = H.264 (WebCodecs), 1 = MJPEG (fallback for
 /// webviews without WebCodecs, e.g. WebKitGTK on Linux). Default H.264.
 static VIDEO_CODEC: AtomicUsize = AtomicUsize::new(0);
+/// Viewer-side session generation. Incremented for every new outgoing
+/// connection and whenever the viewer session ends. State watchers and data
+/// loops from an older generation stop instead of mutating the current
+/// session or sending ICE-restart offers for a finished session.
+static VIEWER_SESSION_GEN: AtomicUsize = AtomicUsize::new(0);
+/// Label of the encoder actually active in the host capture loop.
+static CURRENT_CODEC: Mutex<String> = Mutex::new(String::new());
+/// Latest host telemetry forwarded to the viewer over the data channel, with
+/// the local receive instant (so stale stats from a dead session expire).
+static REMOTE_STATS: Mutex<Option<(std::time::Instant, SessionStats)>> = Mutex::new(None);
+
+/// Host telemetry snapshot sent to the viewer once per second.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct SessionStats {
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub rtt_ms: u32,
+    pub jitter_ms: u32,
+    pub capture_us: u32,
+    pub encode_us: u32,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+}
+
+fn set_current_codec(name: &str) {
+    if let Ok(mut label) = CURRENT_CODEC.lock() {
+        if label.as_str() != name {
+            *label = name.to_string();
+        }
+    }
+}
+
+fn sync_codec_label(encoder: &(dyn video::VideoEncoder + Send), last: &mut String) {
+    let label = encoder.codec_name();
+    if label != *last {
+        set_current_codec(&label);
+        *last = label;
+    }
+}
+
+fn current_codec_label() -> String {
+    CURRENT_CODEC
+        .lock()
+        .map(|label| {
+            if label.is_empty() {
+                "—".to_string()
+            } else {
+                label.clone()
+            }
+        })
+        .unwrap_or_else(|_| "—".to_string())
+}
+
+fn clear_remote_stats() {
+    if let Ok(mut stats) = REMOTE_STATS.lock() {
+        *stats = None;
+    }
+}
+
+fn collect_session_stats() -> SessionStats {
+    let res = CURRENT_RESOLUTION.load(Ordering::Relaxed);
+    SessionStats {
+        fps: CURRENT_FPS.load(Ordering::Relaxed) as u32,
+        bitrate_kbps: CURRENT_BITRATE.load(Ordering::Relaxed) as u32,
+        rtt_ms: CURRENT_LATENCY.load(Ordering::Relaxed) as u32,
+        jitter_ms: RTT_JITTER_MS.load(Ordering::Relaxed) as u32,
+        capture_us: CAPTURE_LATENCY_US.load(Ordering::Relaxed) as u32,
+        encode_us: ENCODE_LATENCY_US.load(Ordering::Relaxed) as u32,
+        width: ((res >> 16) & 0xFFFF) as u32,
+        height: (res & 0xFFFF) as u32,
+        codec: current_codec_label(),
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum DataPacket {
@@ -64,6 +139,8 @@ pub enum DataPacket {
     RequestMonitors,
     /// Host -> viewer: human-readable list of available host monitors.
     MonitorList { monitors: Vec<String> },
+    /// Host -> viewer: live host-side capture/encode/network telemetry.
+    Stats(SessionStats),
 }
 
 fn list_local_monitors() -> Vec<String> {
@@ -236,6 +313,8 @@ fn run_mock_capture(
             return;
         }
     };
+    set_current_codec(&video::VideoEncoder::codec_name(&encoder));
+    CURRENT_RESOLUTION.store(((w as usize) << 16) | h as usize, Ordering::Relaxed);
     let mut x_shift: u8 = 0;
     loop {
         // Drain any switch requests so the channel doesn't back up.
@@ -263,8 +342,14 @@ fn run_mock_capture(
             monitor_id: 0,
         };
 
+        let enc_start = std::time::Instant::now();
         if let Ok(encoded) = video::VideoEncoder::encode(&mut encoder, &frame) {
+            set_current_codec(&video::VideoEncoder::codec_name(&encoder));
             if !encoded.data.is_empty() {
+                ENCODE_LATENCY_US.store(
+                    enc_start.elapsed().as_micros() as usize,
+                    Ordering::Relaxed,
+                );
                 let wire = frame_h264(&encoded.data, encoded.is_keyframe);
                 if frame_tx.blocking_send(wire).is_err() {
                     break;
@@ -560,36 +645,67 @@ async fn get_devices(client: tauri::State<'_, SignalingState>) -> Result<Vec<ser
 
 #[tauri::command]
 async fn get_diagnostics() -> Result<serde_json::Value, String> {
-    let bitrate_kbps = CURRENT_BITRATE.load(Ordering::Relaxed);
-    let latency_ms = CURRENT_LATENCY.load(Ordering::Relaxed);
-    let (_q, delay_ms) = adaptive_params(latency_ms);
-    let measured_fps = CURRENT_FPS.load(Ordering::Relaxed);
-    let fps = if measured_fps > 0 {
-        measured_fps
-    } else if delay_ms > 0 {
-        (1000 / delay_ms) as usize
-    } else {
-        0
-    };
+    // Viewers receive the host's capture/encode/network snapshot over the data
+    // channel, so their HUD can show the real end-to-end pipeline instead of
+    // local zeroes. Ignore snapshots older than a few seconds.
+    let remote = REMOTE_STATS.lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|(received, stats)| {
+            if received.elapsed() < std::time::Duration::from_secs(5) {
+                Some(stats.clone())
+            } else {
+                None
+            }
+        })
+    });
 
-    let encode_us = ENCODE_LATENCY_US.load(Ordering::Relaxed);
-    let capture_us = CAPTURE_LATENCY_US.load(Ordering::Relaxed);
+    let bitrate_kbps = remote
+        .as_ref()
+        .map(|s| s.bitrate_kbps as usize)
+        .unwrap_or_else(|| CURRENT_BITRATE.load(Ordering::Relaxed));
+    let latency_ms = remote
+        .as_ref()
+        .map(|s| s.rtt_ms as usize)
+        .unwrap_or_else(|| CURRENT_LATENCY.load(Ordering::Relaxed));
+    let fps = remote
+        .as_ref()
+        .map(|s| s.fps as usize)
+        .unwrap_or_else(|| CURRENT_FPS.load(Ordering::Relaxed));
+
+    let encode_us = remote
+        .as_ref()
+        .map(|s| s.encode_us as usize)
+        .unwrap_or_else(|| ENCODE_LATENCY_US.load(Ordering::Relaxed));
+    let capture_us = remote
+        .as_ref()
+        .map(|s| s.capture_us as usize)
+        .unwrap_or_else(|| CAPTURE_LATENCY_US.load(Ordering::Relaxed));
     let decode_us = DECODE_LATENCY_US.load(Ordering::Relaxed);
-    let jitter_ms = RTT_JITTER_MS.load(Ordering::Relaxed);
+    let jitter_ms = remote
+        .as_ref()
+        .map(|s| s.jitter_ms as usize)
+        .unwrap_or_else(|| RTT_JITTER_MS.load(Ordering::Relaxed));
     let res = CURRENT_RESOLUTION.load(Ordering::Relaxed);
-    let (w, h) = ((res >> 16) & 0xFFFF, res & 0xFFFF);
+    let (local_w, local_h) = ((res >> 16) & 0xFFFF, res & 0xFFFF);
+    let (w, h) = remote
+        .as_ref()
+        .map(|s| (s.width as usize, s.height as usize))
+        .unwrap_or((local_w, local_h));
     let resolution = if w > 0 && h > 0 {
         format!("{}x{}", w, h)
     } else {
         "—".to_string()
     };
+    let codec = remote
+        .as_ref()
+        .map(|s| s.codec.clone())
+        .unwrap_or_else(current_codec_label);
 
     let fmt_us = |us: usize| -> String {
         if us == 0 { "—".to_string() } else { format!("{:.1}ms", us as f64 / 1000.0) }
     };
 
     Ok(serde_json::json!({
-        "fps": fps, // measured captured frames/sec (falls back to adaptive before first frame)
+        "fps": fps, // measured frames/sec (host telemetry on the viewer)
         "bitrate": format!("{:.2} Mbps", bitrate_kbps as f64 / 1000.0),
         "rtt": format!("{}ms", latency_ms),
         // SCTP DataChannels are reliable (retransmitted), so there is no
@@ -600,7 +716,7 @@ async fn get_diagnostics() -> Result<serde_json::Value, String> {
         "encode_latency": fmt_us(encode_us),
         "decode_latency": fmt_us(decode_us),
         "resolution": resolution,
-        "codec": "H.264 (OpenH264)",
+        "codec": codec,
         "network": "WebRTC P2P (DataChannel)",
         // Legacy field kept for the top status pill.
         "latency": format!("{}ms", latency_ms)
@@ -648,6 +764,10 @@ async fn connect_to_device(
     };
 
     // Reset viewer-side session state before starting the new handshake.
+    // Invalidate any prior session's data loop / state watcher first.
+    let session_gen = VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    clear_remote_stats();
+    DECODE_LATENCY_US.store(0, Ordering::Relaxed);
     *session.webrtc.write().await = None;
     *session.pending_ice.write().await = Vec::new();
     *session.active_session_id.write().await = Some(session_id.clone());
@@ -696,6 +816,9 @@ async fn connect_to_device(
         tokio::spawn(async move {
             let mut last_restart: Option<std::time::Instant> = None;
             while let Some(state_name) = state_rx.recv().await {
+                if session_gen != VIEWER_SESSION_GEN.load(Ordering::Relaxed) {
+                    break;
+                }
                 let st = app_handle.state::<AppSession>();
                 *st.connection_state.write().await = state_name.clone();
                 let _ = app_handle.emit_all(
@@ -761,12 +884,19 @@ async fn connect_to_device(
         let mut clip = remote_core::clipboard::ClipboardManager::new();
         let mut last_text = clip.get_text().unwrap_or_default();
         loop {
+            if session_gen != VIEWER_SESSION_GEN.load(Ordering::Relaxed) {
+                break;
+            }
             tokio::select! {
                 maybe = data_rx.recv() => {
                     let Some(bytes) = maybe else {
-                        info!("Viewer data channel closed.");
+                        end_viewer_session(&app_for_data, session_gen, "data channel closed").await;
                         break;
                     };
+                    if bytes.is_empty() {
+                        end_viewer_session(&app_for_data, session_gen, "host closed data channel").await;
+                        break;
+                    }
                     if let Ok(packet) = bincode::deserialize::<DataPacket>(&bytes) {
                         match packet {
                             DataPacket::Clipboard(text) => {
@@ -782,14 +912,14 @@ async fn connect_to_device(
                                     }
                                 }
                             }
+                            DataPacket::Stats(stats) => {
+                                if let Ok(mut remote) = REMOTE_STATS.lock() {
+                                    *remote = Some((std::time::Instant::now(), stats));
+                                }
+                            }
                             DataPacket::Disconnect => {
                                 info!("Viewer received Disconnect from host; ending session.");
-                                let st = app_for_data.state::<AppSession>();
-                                *st.connection_state.write().await = "ended".to_string();
-                                let _ = app_for_data.emit_all(
-                                    "connection_state_changed",
-                                    serde_json::json!({ "state": "ended" }),
-                                );
+                                end_viewer_session(&app_for_data, session_gen, "host disconnect").await;
                                 break;
                             }
                             DataPacket::MonitorList { monitors } => {
@@ -1016,6 +1146,17 @@ async fn request_monitors(session: tauri::State<'_, AppSession>) -> Result<(), S
     Ok(())
 }
 
+/// Read the local OS clipboard text for the viewer's manual "sync clipboard"
+/// action. Doing this in Rust avoids WebView2's navigator.clipboard permission
+/// prompt and works even when the frontend has no user-activation gesture.
+#[tauri::command]
+fn read_local_clipboard() -> Result<String, String> {
+    let mut clip = remote_core::clipboard::ClipboardManager::new();
+    clip.get_text()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "Clipboard is empty or unavailable".to_string())
+}
+
 #[tauri::command]
 async fn sync_clipboard(text: String, session: tauri::State<'_, AppSession>) -> Result<(), String> {
     if !session.permissions.read().await.clipboard {
@@ -1225,6 +1366,11 @@ async fn process_offer_internal(
         // duplication before starting a new one. Without this, a reconnect
         // finds the duplication still held and falls back to the mock gradient.
         let my_gen = CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        clear_remote_stats();
+        AUDIO_MUTED.store(false, Ordering::Relaxed);
+        ENCODE_LATENCY_US.store(0, Ordering::Relaxed);
+        CAPTURE_LATENCY_US.store(0, Ordering::Relaxed);
+        RTT_JITTER_MS.store(0, Ordering::Relaxed);
         *session.active_client.write().await = client;
         *session.permissions.write().await = permissions.clone();
         *session.active_session_id.write().await = Some(session_id.clone());
@@ -1311,9 +1457,16 @@ async fn process_offer_internal(
                         maybe = data_rx.recv() => {
                             let Some(bytes) = maybe else {
                                 info!("Host data channel closed; ending data loop.");
+                                CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
                                 let _ = pc.close().await;
                                 break 'host_data_loop;
                             };
+                            if bytes.is_empty() {
+                                info!("Host data channel closed by peer; ending session.");
+                                CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
+                                let _ = pc.close().await;
+                                break 'host_data_loop;
+                            }
                             if let Ok(packet) = bincode::deserialize::<DataPacket>(&bytes) {
                                 match packet {
                                     DataPacket::Input(event) => {
@@ -1414,15 +1567,22 @@ async fn process_offer_internal(
                                     }
                                     DataPacket::MonitorList { .. } => { /* host does not expect this */ }
                                     DataPacket::Ping { .. } => { /* host doesn't expect pings */ }
+                                    DataPacket::Stats(_) => { /* host does not expect stats */ }
                                 }
                             }
                         }
                         _ = tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {
-                            // Send a latency probe each tick.
+                            // Send a latency probe and a full telemetry snapshot
+                            // each tick so the viewer HUD reflects the real host
+                            // capture/encode pipeline.
                             if let Some(channel) = &dc {
                                 ping_nonce = ping_nonce.wrapping_add(1);
                                 let ping = DataPacket::Ping { nonce: ping_nonce, ts_micros: now_micros() };
                                 if let Ok(bytes) = bincode::serialize(&ping) {
+                                    let _ = channel.send(&bytes.into()).await;
+                                }
+                                let stats = DataPacket::Stats(collect_session_stats());
+                                if let Ok(bytes) = bincode::serialize(&stats) {
                                     let _ = channel.send(&bytes.into()).await;
                                 }
                             }
@@ -1566,14 +1726,19 @@ async fn process_offer_internal(
                                 }
                                 let mut current_codec = VIDEO_CODEC.load(Ordering::Relaxed);
                                 let mut encoder = build_encoder(current_codec);
+                                let mut last_codec_label = String::new();
+                                sync_codec_label(&*encoder, &mut last_codec_label);
                                 let mut last_frame: Option<screen_capture::Frame> = None;
+                                let frame_budget = std::time::Duration::from_micros(16_667);
                                 loop {
+                                    let loop_start = std::time::Instant::now();
                                     // Rebuild the encoder if the viewer changed codec.
                                     let want = VIDEO_CODEC.load(Ordering::Relaxed);
                                     if want != current_codec {
                                         tracing::info!("Codec changed {} -> {}, rebuilding encoder.", current_codec, want);
                                         current_codec = want;
                                         encoder = build_encoder(current_codec);
+                                        sync_codec_label(&*encoder, &mut last_codec_label);
                                     }
                                     // Exit if a newer session started (releases DXGI for it).
                                     if CAPTURE_GENERATION.load(Ordering::Relaxed) != my_gen {
@@ -1606,7 +1771,9 @@ async fn process_offer_internal(
                                             last_frame = Some(frame);
                                             let f = last_frame.as_ref().unwrap();
                                             let enc_start = std::time::Instant::now();
-                                            match encoder.encode(f) {
+                                            let encoded = encoder.encode(f);
+                                            sync_codec_label(&*encoder, &mut last_codec_label);
+                                            match encoded {
                                                 Ok(encoded) if !encoded.data.is_empty() => {
                                                     ENCODE_LATENCY_US.store(
                                                         enc_start.elapsed().as_micros() as usize,
@@ -1631,9 +1798,9 @@ async fn process_offer_internal(
                                             // the last frame so the encoder's periodic keyframe
                                             // timer still fires and mid-stream viewers can sync.
                                             if let Some(f) = last_frame.as_ref() {
-                                                if let Ok(encoded) =
-                                                    encoder.encode(f)
-                                                {
+                                                let encoded = encoder.encode(f);
+                                                sync_codec_label(&*encoder, &mut last_codec_label);
+                                                if let Ok(encoded) = encoded {
                                                     if encoded.is_keyframe && !encoded.data.is_empty() {
                                                         let wire = frame_h264(
                                                             &encoded.data,
@@ -1662,12 +1829,18 @@ async fn process_offer_internal(
                                         }
                                     }
 
-                                    // Adaptive frame-rate cap derived from live
-                                    // RTT. DXGI only returns changed frames, so
-                                    // this is an upper bound, not a busy loop.
-                                    let rtt = CURRENT_LATENCY.load(Ordering::Relaxed);
-                                    let (_q, delay_ms) = adaptive_params(rtt);
-                                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                                    // H.264 is paced by DXGI frame arrival and the
+                                    // hardware encoder's 60 fps target. Only the
+                                    // legacy MJPEG fallback uses the RTT-derived
+                                    // throttle; sleeping after every hardware
+                                    // frame capped 1080p capture far below 60 fps.
+                                    if current_codec == 1 {
+                                        let rtt = CURRENT_LATENCY.load(Ordering::Relaxed);
+                                        let (_q, delay_ms) = adaptive_params(rtt);
+                                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                                    } else if let Some(remaining) = frame_budget.checked_sub(loop_start.elapsed()) {
+                                        std::thread::sleep(remaining);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1726,16 +1899,21 @@ async fn process_offer_internal(
                         Ok(mut capture) => {
                             tracing::info!("WASAPI loopback audio capture active.");
 
-                            // Advertise the real capture format to the viewer as
-                            // the first message: magic "RCAF" + u32 LE sample_rate
-                            // + u16 LE channels. The viewer configures its
-                            // AudioContext from this instead of assuming 48kHz/2ch.
+                            // Advertise the normalized stream format: magic
+                            // "RCAF" + u32 LE sample_rate + u16 LE channels.
+                            // The host resampler converts device loopback audio
+                            // (often 192 kHz stereo F32) to 48 kHz stereo so the
+                            // data channel carries ~3 Mbps instead of ~12 Mbps.
                             let mut header = Vec::with_capacity(10);
                             header.extend_from_slice(b"RCAF");
-                            header.extend_from_slice(&capture.sample_rate.to_le_bytes());
-                            header.extend_from_slice(&capture.channels.to_le_bytes());
+                            header.extend_from_slice(&remote_core::audio::STREAM_SAMPLE_RATE.to_le_bytes());
+                            header.extend_from_slice(&remote_core::audio::STREAM_CHANNELS.to_le_bytes());
                             let _ = pcm_tx.blocking_send(header);
 
+                            let mut resampler = remote_core::audio::StereoResampler::new(
+                                capture.sample_rate,
+                                capture.channels,
+                            );
                             let mut scratch = vec![0f32; 4096];
                             loop {
                                 // Drop audio while muted to honor the viewer toggle
@@ -1743,6 +1921,10 @@ async fn process_offer_internal(
                                 if AUDIO_MUTED.load(Ordering::Relaxed) {
                                     // Keep the ring from overflowing while muted.
                                     while capture.consumer.pop().is_some() {}
+                                    resampler = remote_core::audio::StereoResampler::new(
+                                        capture.sample_rate,
+                                        capture.channels,
+                                    );
                                     std::thread::sleep(std::time::Duration::from_millis(20));
                                     continue;
                                 }
@@ -1753,9 +1935,13 @@ async fn process_offer_internal(
                                     continue;
                                 }
 
+                                let pcm = resampler.process(&scratch[..n]);
+                                if pcm.is_empty() {
+                                    continue;
+                                }
                                 // Serialize f32 samples as little-endian bytes.
-                                let mut bytes = Vec::with_capacity(n * 4);
-                                for &s in &scratch[..n] {
+                                let mut bytes = Vec::with_capacity(pcm.len() * 4);
+                                for &s in &pcm {
                                     bytes.extend_from_slice(&s.to_le_bytes());
                                 }
                                 if pcm_tx.blocking_send(bytes).is_err() {
@@ -1843,9 +2029,41 @@ async fn send_input_event(event: input::InputEvent, session: tauri::State<'_, Ap
     Ok(())
 }
 
+/// Viewer-side: finish the current session and cancel its background state
+/// watcher and data loop. Only the data loop belonging to the current session
+/// generation may end the session, so a stale loop from a replaced connection
+/// can never clobber a newer session.
+async fn end_viewer_session(app: &tauri::AppHandle, session_gen: usize, reason: &str) {
+    if session_gen != VIEWER_SESSION_GEN.load(Ordering::Relaxed) {
+        return;
+    }
+    // Invalidate the state watcher before closing so a late WebRTC
+    // "disconnected"/"failed" event cannot start an ICE-restart offer for a
+    // session that has already ended.
+    VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+    clear_remote_stats();
+    let st = app.state::<AppSession>();
+    let previous_state = st.connection_state.read().await.clone();
+    let old_transport = st.webrtc.write().await.take();
+    *st.active_session_id.write().await = None;
+    if let Some(transport) = old_transport {
+        let _ = transport.peer_connection.close().await;
+    }
+    if previous_state != "idle" && previous_state != "ended" {
+        *st.connection_state.write().await = "ended".to_string();
+        let _ = app.emit_all(
+            "connection_state_changed",
+            serde_json::json!({ "state": "ended" }),
+        );
+    }
+    info!("Viewer session ended ({}).", reason);
+}
+
 #[tauri::command]
 async fn terminate_host_session(session: tauri::State<'_, AppSession>) -> Result<(), String> {
     info!("Terminating active session");
+    // Cancel any viewer-side reconnect/state watcher for this session.
+    VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
     // Stop the capture thread (releases DXGI) by advancing the generation.
     CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
     if let Some(transport) = session.webrtc.write().await.take() {
@@ -1865,6 +2083,7 @@ async fn terminate_host_session(session: tauri::State<'_, AppSession>) -> Result
     *session.connection_state.write().await = "idle".to_string();
     *session.expected_host_key.write().await = None;
     AUDIO_MUTED.store(false, Ordering::Relaxed);
+    clear_remote_stats();
     session.pending_ice.write().await.clear();
     Ok(())
 }
@@ -1872,6 +2091,7 @@ async fn terminate_host_session(session: tauri::State<'_, AppSession>) -> Result
 async fn cleanup_host_session(session: &AppSession) {
     CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
     AUDIO_MUTED.store(false, Ordering::Relaxed);
+    clear_remote_stats();
     let transport = session.webrtc.write().await.take();
     if let Some(transport) = transport {
         let _ = transport.peer_connection.close().await;
@@ -2364,6 +2584,7 @@ fn main() {
             connect_to_device,
             request_monitors,
             sync_clipboard,
+            read_local_clipboard,
             get_connection_state,
             get_trusted_devices,
             remove_trusted_device,

@@ -20,11 +20,13 @@ export function DiagnosticsPanel() {
   const [metrics, setMetrics] = useState<Metrics | null>(null);
 
   useEffect(() => {
-    const interval = setInterval(() => {
+    const fetchMetrics = () => {
       invoke<Metrics>("get_diagnostics")
         .then(setMetrics)
         .catch(console.error);
-    }, 1000);
+    };
+    fetchMetrics();
+    const interval = setInterval(fetchMetrics, 1000);
     return () => clearInterval(interval);
   }, []);
 

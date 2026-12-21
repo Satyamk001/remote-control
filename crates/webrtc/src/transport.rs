@@ -164,6 +164,19 @@ impl WebRtcTransport {
             }));
         }
 
+        // When the peer closes the data channel (for example the viewer clicks
+        // Disconnect, which closes its peer connection), wake the application
+        // data loop promptly with an empty sentinel instead of waiting for the
+        // ICE disconnected timeout. Both data loops treat an empty payload as
+        // channel closure.
+        let close_tx = data_tx.clone();
+        data_channel.on_close(Box::new(move || {
+            let tx_inner = close_tx.clone();
+            Box::pin(async move {
+                let _ = tx_inner.send(Vec::new()).await;
+            })
+        }));
+
         let tx = data_tx.clone();
         data_channel.on_message(Box::new(move |msg| {
             let tx_inner = tx.clone();

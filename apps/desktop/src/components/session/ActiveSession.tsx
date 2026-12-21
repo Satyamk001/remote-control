@@ -43,6 +43,9 @@ export function ActiveSession({
   // explainable without devtools. Cleared once the first frame paints.
   const [videoStatus, setVideoStatus] = useState<string>("Waiting for video…");
   const [firstFramePainted, setFirstFramePainted] = useState(false);
+  // Real telemetry for the status pill. The host forwards its capture/encode
+  // stats to the viewer, and get_diagnostics exposes them to this HUD.
+  const [liveMetrics, setLiveMetrics] = useState<{ fps: number; rtt: string } | null>(null);
   
   const toolbarTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -66,6 +69,24 @@ export function ActiveSession({
     const t = setTimeout(() => onDisconnect(), 2500);
     return () => clearTimeout(t);
   }, [connectionState]);
+
+  // Poll live session metrics for the floating status pill.
+  useEffect(() => {
+    let active = true;
+    const fetchMetrics = () => {
+      invoke<{ fps: number; rtt: string }>("get_diagnostics")
+        .then((m) => {
+          if (active) setLiveMetrics({ fps: m.fps, rtt: m.rtt });
+        })
+        .catch(() => {});
+    };
+    fetchMetrics();
+    const interval = setInterval(fetchMetrics, 1000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   // Discover the host's real monitor list and keep it fresh.
   useEffect(() => {
@@ -700,7 +721,7 @@ export function ActiveSession({
 
   const handleSyncClipboard = async () => {
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await invoke<string>("read_local_clipboard");
       await invoke("sync_clipboard", { text });
       setClipboardCopied(true);
       setTimeout(() => setClipboardCopied(false), 2000);
@@ -747,9 +768,13 @@ export function ActiveSession({
           title="Toggle telemetry HUD"
         >
           <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-          <span className="font-semibold text-emerald-400">60 FPS</span>
+          <span className="font-semibold text-emerald-400">
+            {liveMetrics ? `${liveMetrics.fps} FPS` : "— FPS"}
+          </span>
           <span className="text-muted-foreground hidden sm:inline">·</span>
-          <span className="text-muted-foreground hidden sm:inline">&lt; 35ms RTT</span>
+          <span className="text-muted-foreground hidden sm:inline">
+            {liveMetrics ? `${liveMetrics.rtt} RTT` : "— RTT"}
+          </span>
           <Activity className="h-3.5 w-3.5 text-primary ml-1 shrink-0" />
         </button>
       </div>

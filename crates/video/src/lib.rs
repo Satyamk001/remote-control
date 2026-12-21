@@ -28,6 +28,13 @@ pub struct EncodedFrame {
 
 pub trait VideoEncoder {
     fn encode(&mut self, frame: &Frame) -> Result<EncodedFrame, VideoError>;
+
+    /// Human-readable label for the encoder actually in use (for example
+    /// "H.264 (Intel® Quick Sync Video H.264 Encoder MFT)" or
+    /// "H.264 (OpenH264)"). Used for live diagnostics and host telemetry.
+    fn codec_name(&self) -> String {
+        "unknown".to_string()
+    }
 }
 
 pub trait VideoDecoder {

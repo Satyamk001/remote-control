@@ -1,5 +1,5 @@
 use arboard::Clipboard;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 pub struct ClipboardManager {
     clipboard: Option<Clipboard>,
@@ -34,7 +34,9 @@ impl ClipboardManager {
             match clip.get_text() {
                 Ok(text) => Some(text),
                 Err(e) => {
-                    error!("Failed to read clipboard text: {}", e);
+                    // An empty clipboard, or one containing only non-text
+                    // formats, is normal while polling and is not a failure.
+                    debug!("Clipboard read returned no text: {}", e);
                     None
                 }
             }
