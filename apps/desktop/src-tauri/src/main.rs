@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tauri::Manager;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 static BYTES_SENT: AtomicUsize = AtomicUsize::new(0);
 static BYTES_RECEIVED: AtomicUsize = AtomicUsize::new(0);
@@ -141,6 +141,42 @@ pub enum DataPacket {
     MonitorList { monitors: Vec<String> },
     /// Host -> viewer: live host-side capture/encode/network telemetry.
     Stats(SessionStats),
+    /// Host -> viewer: file offer accepted; chunks may follow.
+    FileAccepted { file_id: String },
+    /// Host -> viewer: file offer rejected (permission denied, collision, etc.).
+    FileRejected { file_id: String, reason: String },
+    /// Host -> viewer: file transfer finalized on host disk.
+    FileCompleteAck { file_id: String },
+    /// Host -> viewer: transfer failed after acceptance.
+    FileFailed { file_id: String, reason: String },
+}
+
+/// Host acknowledgments routed from the viewer data loop back to `send_file`.
+#[derive(Debug)]
+enum FileAck {
+    Accepted,
+    Rejected(String),
+    Complete,
+    Failed(String),
+}
+
+fn format_transfer_error(err: &remote_core::transfer::TransferError) -> String {
+    use remote_core::transfer::TransferError;
+    match err {
+        TransferError::PathTraversal => "Invalid filename".to_string(),
+        TransferError::FileExists => "A file with that name already exists on the host".to_string(),
+        TransferError::ChecksumMismatch => "A file chunk failed checksum validation".to_string(),
+        TransferError::InvalidState => "The upload sequence was invalid or incomplete".to_string(),
+        TransferError::Io(_) => format!("The host could not write the file ({})", err),
+    }
+}
+
+async fn resolve_file_ack(app: &tauri::AppHandle, file_id: &str, ack: FileAck) {
+    let session = app.state::<AppSession>();
+    let pending = session.file_acks.lock().await;
+    if let Some(tx) = pending.get(file_id) {
+        let _ = tx.send(ack);
+    }
 }
 
 fn list_local_monitors() -> Vec<String> {
@@ -410,6 +446,8 @@ struct AppSession {
     expected_host_key: tokio::sync::RwLock<Option<String>>,
     /// Recently seen auth-proof nonces for replay protection.
     seen_nonces: tokio::sync::Mutex<HashMap<String, i64>>,
+    /// Viewer-side pending file upload acknowledgments, keyed by file_id.
+    file_acks: tokio::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<FileAck>>>,
     trusted_devices: tokio::sync::RwLock<HashMap<String, TrustedDevice>>,
     data_dir: std::path::PathBuf,
 }
@@ -768,6 +806,7 @@ async fn connect_to_device(
     let session_gen = VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     clear_remote_stats();
     DECODE_LATENCY_US.store(0, Ordering::Relaxed);
+    session.file_acks.lock().await.clear();
     *session.webrtc.write().await = None;
     *session.pending_ice.write().await = Vec::new();
     *session.active_session_id.write().await = Some(session_id.clone());
@@ -928,6 +967,18 @@ async fn connect_to_device(
                                     serde_json::json!({ "monitors": monitors }),
                                 );
                             }
+                            DataPacket::FileAccepted { file_id } => {
+                                resolve_file_ack(&app_for_data, &file_id, FileAck::Accepted).await;
+                            }
+                            DataPacket::FileRejected { file_id, reason } => {
+                                resolve_file_ack(&app_for_data, &file_id, FileAck::Rejected(reason)).await;
+                            }
+                            DataPacket::FileCompleteAck { file_id } => {
+                                resolve_file_ack(&app_for_data, &file_id, FileAck::Complete).await;
+                            }
+                            DataPacket::FileFailed { file_id, reason } => {
+                                resolve_file_ack(&app_for_data, &file_id, FileAck::Failed(reason)).await;
+                            }
                             _ => { info!("Client received packet: {:?}", packet); }
                         }
                     }
@@ -1061,40 +1112,88 @@ async fn send_file(
 
     let file_id = format!("{}-{}", now_micros(), filename.len());
     let size = data.len() as u64;
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<FileAck>();
+    session.file_acks.lock().await.insert(file_id.clone(), ack_tx);
 
-    // Offer.
-    let offer = DataPacket::FileOffer {
-        file_id: file_id.clone(),
-        filename: filename.clone(),
-        size,
-    };
-    let bytes = bincode::serialize(&offer).map_err(|e| e.to_string())?;
-    dc.send(&bytes.into()).await.map_err(|e| e.to_string())?;
-
-    // Chunks (16KB), each CRC32-checked, in sequence.
-    const CHUNK: usize = 16 * 1024;
-    let dc2: Arc<_> = dc.clone();
-    for (seq, chunk) in data.chunks(CHUNK).enumerate() {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(chunk);
-        let checksum = hasher.finalize();
-        let packet = DataPacket::FileChunk {
+    let result: Result<(), String> = async {
+        // Offer and wait for the host to accept before pushing any chunks.
+        let offer = DataPacket::FileOffer {
             file_id: file_id.clone(),
-            seq: seq as u64,
-            data: chunk.to_vec(),
-            checksum,
+            filename: filename.clone(),
+            size,
         };
-        let bytes = bincode::serialize(&packet).map_err(|e| e.to_string())?;
-        dc2.send(&bytes.into()).await.map_err(|e| e.to_string())?;
+        let bytes = bincode::serialize(&offer).map_err(|e| e.to_string())?;
+        dc.send(&bytes.into()).await.map_err(|e| e.to_string())?;
+
+        match tokio::time::timeout(std::time::Duration::from_secs(10), ack_rx.recv()).await {
+            Ok(Some(FileAck::Accepted)) => {}
+            Ok(Some(FileAck::Rejected(reason))) => {
+                return Err(format!("Host rejected file '{}': {}", filename, reason));
+            }
+            Ok(Some(FileAck::Failed(reason))) => {
+                return Err(format!("Host failed to receive '{}': {}", filename, reason));
+            }
+            Ok(Some(_)) => {
+                return Err("Unexpected response while waiting for host to accept file".to_string());
+            }
+            Ok(None) => {
+                return Err("Session closed while waiting for the host to accept the file".to_string());
+            }
+            Err(_) => return Err("Timed out waiting for the host to accept the file".to_string()),
+        }
+
+        // Chunks (16KB), each CRC32-checked, in sequence.
+        const CHUNK: usize = 16 * 1024;
+        let dc2: Arc<_> = dc.clone();
+        for (seq, chunk) in data.chunks(CHUNK).enumerate() {
+            // Stop early if the host reports a failure while chunks are in flight.
+            while let Ok(ack) = ack_rx.try_recv() {
+                match ack {
+                    FileAck::Rejected(reason) | FileAck::Failed(reason) => {
+                        return Err(format!("File transfer failed: {}", reason));
+                    }
+                    _ => {}
+                }
+            }
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(chunk);
+            let checksum = hasher.finalize();
+            let packet = DataPacket::FileChunk {
+                file_id: file_id.clone(),
+                seq: seq as u64,
+                data: chunk.to_vec(),
+                checksum,
+            };
+            let bytes = bincode::serialize(&packet).map_err(|e| e.to_string())?;
+            dc2.send(&bytes.into())
+                .await
+                .map_err(|e| format!("Data channel closed during file transfer: {}", e))?;
+        }
+
+        // Complete and wait for the host's final acknowledgment.
+        let complete = DataPacket::FileComplete { file_id: file_id.clone() };
+        let bytes = bincode::serialize(&complete).map_err(|e| e.to_string())?;
+        dc2.send(&bytes.into())
+            .await
+            .map_err(|e| format!("Data channel closed while finalizing file transfer: {}", e))?;
+
+        match tokio::time::timeout(std::time::Duration::from_secs(30), ack_rx.recv()).await {
+            Ok(Some(FileAck::Complete)) => {
+                info!("File '{}' sent and acknowledged by host ({} bytes).", filename, size);
+                Ok(())
+            }
+            Ok(Some(FileAck::Rejected(reason))) | Ok(Some(FileAck::Failed(reason))) => {
+                Err(format!("Host failed to save '{}': {}", filename, reason))
+            }
+            Ok(Some(_)) => Err("Unexpected response while finalizing file transfer".to_string()),
+            Ok(None) => Err("Session closed while the host was finalizing the file".to_string()),
+            Err(_) => Err("Timed out waiting for the host to confirm the file transfer".to_string()),
+        }
     }
+    .await;
 
-    // Complete.
-    let complete = DataPacket::FileComplete { file_id };
-    let bytes = bincode::serialize(&complete).map_err(|e| e.to_string())?;
-    dc2.send(&bytes.into()).await.map_err(|e| e.to_string())?;
-
-    info!("Sent file '{}' ({} bytes) over data channel.", filename, size);
-    Ok(())
+    session.file_acks.lock().await.remove(&file_id);
+    result
 }
 
 #[tauri::command]
@@ -1451,6 +1550,7 @@ async fn process_offer_internal(
                     .join("downloads");
                 let _ = std::fs::create_dir_all(&downloads);
                 let mut file_rx = remote_core::transfer::FileReceiver::new(downloads);
+                let mut failed_files: HashSet<String> = HashSet::new();
                 
                 'host_data_loop: loop {
                     tokio::select! {
@@ -1520,31 +1620,73 @@ async fn process_offer_internal(
                                         }
                                     }
                                     DataPacket::FileOffer { file_id, filename, size } => {
-                                        if !data_permissions.files {
+                                        let response = if !data_permissions.files {
                                             let _ = file_rx.cancel_transfer(&file_id);
-                                            continue;
-                                        }
-                                        info!("File offer: {} ({} bytes)", filename, size);
-                                        if let Err(e) = file_rx.accept_offer(&file_id, &filename, size) {
-                                            error!("Rejected file offer {}: {:?}", filename, e);
+                                            warn!("Rejected file offer '{}': Files permission is disabled.", filename);
+                                            DataPacket::FileRejected {
+                                                file_id: file_id.clone(),
+                                                reason: "File transfers are not permitted by the host".to_string(),
+                                            }
+                                        } else {
+                                            info!("File offer: {} ({} bytes)", filename, size);
+                                            match file_rx.accept_offer(&file_id, &filename, size) {
+                                                Ok(()) => DataPacket::FileAccepted { file_id: file_id.clone() },
+                                                Err(e) => {
+                                                    let reason = format_transfer_error(&e);
+                                                    warn!("Rejected file offer '{}': {}", filename, reason);
+                                                    DataPacket::FileRejected { file_id: file_id.clone(), reason }
+                                                }
+                                            }
+                                        };
+                                        if let Some(channel) = &dc {
+                                            if let Ok(bytes) = bincode::serialize(&response) {
+                                                let _ = channel.send(&bytes.into()).await;
+                                            }
                                         }
                                     }
                                     DataPacket::FileChunk { file_id, seq, data, checksum } => {
-                                        if !data_permissions.files {
+                                        if !data_permissions.files || failed_files.contains(&file_id) {
                                             continue;
                                         }
                                         if let Err(e) = file_rx.receive_chunk(&file_id, seq, &data, checksum) {
-                                            error!("File chunk {} seq {} failed: {:?}", file_id, seq, e);
+                                            let reason = format_transfer_error(&e);
+                                            error!("File chunk {} seq {} failed: {}", file_id, seq, reason);
                                             file_rx.cancel_transfer(&file_id);
+                                            failed_files.insert(file_id.clone());
+                                            if let Some(channel) = &dc {
+                                                let packet = DataPacket::FileFailed { file_id, reason };
+                                                if let Ok(bytes) = bincode::serialize(&packet) {
+                                                    let _ = channel.send(&bytes.into()).await;
+                                                }
+                                            }
                                         }
                                     }
                                     DataPacket::FileComplete { file_id } => {
-                                        if !data_permissions.files {
+                                        if !data_permissions.files || failed_files.contains(&file_id) {
                                             continue;
                                         }
                                         match file_rx.complete_transfer(&file_id) {
-                                            Ok(_) => info!("File {} received successfully.", file_id),
-                                            Err(e) => error!("File complete {} failed: {:?}", file_id, e),
+                                            Ok(()) => {
+                                                info!("File {} received successfully.", file_id);
+                                                if let Some(channel) = &dc {
+                                                    let packet = DataPacket::FileCompleteAck { file_id: file_id.clone() };
+                                                    if let Ok(bytes) = bincode::serialize(&packet) {
+                                                        let _ = channel.send(&bytes.into()).await;
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let reason = format_transfer_error(&e);
+                                                error!("File complete {} failed: {}", file_id, reason);
+                                                file_rx.cancel_transfer(&file_id);
+                                                failed_files.insert(file_id.clone());
+                                                if let Some(channel) = &dc {
+                                                    let packet = DataPacket::FileFailed { file_id, reason };
+                                                    if let Ok(bytes) = bincode::serialize(&packet) {
+                                                        let _ = channel.send(&bytes.into()).await;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     DataPacket::SetCodec { codec } => {
@@ -1568,6 +1710,12 @@ async fn process_offer_internal(
                                     DataPacket::MonitorList { .. } => { /* host does not expect this */ }
                                     DataPacket::Ping { .. } => { /* host doesn't expect pings */ }
                                     DataPacket::Stats(_) => { /* host does not expect stats */ }
+                                    DataPacket::FileAccepted { .. }
+                                    | DataPacket::FileRejected { .. }
+                                    | DataPacket::FileCompleteAck { .. }
+                                    | DataPacket::FileFailed { .. } => {
+                                        /* viewer-only file transfer acknowledgments */
+                                    }
                                 }
                             }
                         }
@@ -2043,6 +2191,7 @@ async fn end_viewer_session(app: &tauri::AppHandle, session_gen: usize, reason: 
     VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
     clear_remote_stats();
     let st = app.state::<AppSession>();
+    st.file_acks.lock().await.clear();
     let previous_state = st.connection_state.read().await.clone();
     let old_transport = st.webrtc.write().await.take();
     *st.active_session_id.write().await = None;
@@ -2064,6 +2213,7 @@ async fn terminate_host_session(session: tauri::State<'_, AppSession>) -> Result
     info!("Terminating active session");
     // Cancel any viewer-side reconnect/state watcher for this session.
     VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+    session.file_acks.lock().await.clear();
     // Stop the capture thread (releases DXGI) by advancing the generation.
     CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
     if let Some(transport) = session.webrtc.write().await.take() {
@@ -2363,6 +2513,12 @@ async fn handle_signaling_event(
                     .filter(|r| !r.trim().is_empty())
                     .unwrap_or_else(|| "Connection request was rejected by the host".to_string());
                 info!("Viewer session {} rejected: {}", session_id, message);
+                // Invalidate this session's watcher/data loop before closing so
+                // the peer-connection "closed" event cannot overwrite the
+                // rejection with an "ended" state (which would hide the reason).
+                VIEWER_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+                state.file_acks.lock().await.clear();
+                *state.active_session_id.write().await = None;
                 let rejected_transport = state.webrtc.write().await.take();
                 if let Some(transport) = rejected_transport {
                     let _ = transport.peer_connection.close().await;
@@ -2483,6 +2639,7 @@ fn main() {
                 connection_state: tokio::sync::RwLock::new("idle".to_string()),
                 expected_host_key: tokio::sync::RwLock::new(None),
                 seen_nonces: tokio::sync::Mutex::new(HashMap::new()),
+                file_acks: tokio::sync::Mutex::new(HashMap::new()),
                 trusted_devices: tokio::sync::RwLock::new(trusted_devices),
                 data_dir: app_data_dir,
             });

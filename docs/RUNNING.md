@@ -1,8 +1,8 @@
 # Running Remote Control
 
 This guide covers how to build and run the application for a real end-to-end
-test. The app has only been verified to compile/type-check; this is the first
-real run.
+test. For the repeatable two-instance Windows loopback check, see
+`docs/self-test-loopback.md` and `scripts/validate-two-peer.mjs`.
 
 ## 1. Prerequisites
 
@@ -54,7 +54,8 @@ cp /tmp/target-wsl/x86_64-pc-windows-gnu/release/desktop.exe \
    generates a persistent Ed25519 Device ID on first launch.
 2. **On the HOST machine** (the one being controlled): go to the **Host Agent**
    tab. It shows this machine's Device ID and listens for incoming requests.
-   Optionally enable auto-accept.
+   Optionally enable **Trusted Auto-Accept** (applies only to devices saved via
+   **Remember this PC**).
 3. **On the VIEWER machine** (the one controlling): the **Connect** tab lists
    discovered hosts. Click the target host to connect.
 4. **On the HOST**: approve the incoming connection request (unless auto-accept
@@ -65,7 +66,8 @@ cp /tmp/target-wsl/x86_64-pc-windows-gnu/release/desktop.exe \
 ## 4. Toggles (viewer control dock, bottom center)
 
 - Monitor switcher, audio mute, clipboard sync, **file upload** (sends a local
-  file to the host's `downloads/` folder), fullscreen, disconnect.
+  file to the host's `downloads/` folder; the viewer reports success only after
+  the host acknowledges completion), fullscreen, disconnect.
 - Telemetry HUD: click the status pill (top-right) for live FPS, bitrate, RTT,
   jitter, and capture/encode/decode latency.
 

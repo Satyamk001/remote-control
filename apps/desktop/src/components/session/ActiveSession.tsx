@@ -54,13 +54,19 @@ export function ActiveSession({
   // Mirrors isAudioMuted for the long-lived audio effect to read live.
   const mutedRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
   // Video path, resolved by capability probe below:
   //   "detecting" -> probing H.264 decode support
   //   "h264"      -> WebCodecs can decode H.264 (Windows/WebView2)
   //   "mjpeg"     -> fall back to JPEG <img> (e.g. WebKitGTK: the VideoDecoder
   //                  API exists but has no H.264 backend)
   const [videoMode, setVideoMode] = useState<"detecting" | "h264" | "mjpeg">("detecting");
+
+  useEffect(() => () => {
+    if (uploadNoticeTimerRef.current) clearTimeout(uploadNoticeTimerRef.current);
+  }, []);
 
   // When the remote session ends (host left), return to the dashboard after a
   // brief moment so the viewer isn't stranded on a dead screen.
@@ -702,18 +708,28 @@ export function ActiveSession({
     }
   };
 
+  const showUploadNotice = (notice: { kind: "success" | "error"; message: string }) => {
+    setUploadNotice(notice);
+    if (uploadNoticeTimerRef.current) clearTimeout(uploadNoticeTimerRef.current);
+    uploadNoticeTimerRef.current = setTimeout(() => setUploadNotice(null), 5000);
+  };
+
   const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = ""; // allow re-selecting the same file later
     if (!file) return;
+    const filename = file.name;
     try {
       setUploading(true);
       const buf = await file.arrayBuffer();
       // Tauri IPC serializes number[] for Vec<u8>.
       const data = Array.from(new Uint8Array(buf));
-      await invoke("send_file", { filename: file.name, data });
+      await invoke("send_file", { filename, data });
+      showUploadNotice({ kind: "success", message: `Sent ${filename} to the host` });
     } catch (err) {
+      const message = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
       console.error("File upload failed:", err);
+      showUploadNotice({ kind: "error", message: `File not sent: ${message}` });
     } finally {
       setUploading(false);
     }
@@ -778,6 +794,22 @@ export function ActiveSession({
           <Activity className="h-3.5 w-3.5 text-primary ml-1 shrink-0" />
         </button>
       </div>
+
+      {/* File transfer result toast */}
+      {uploadNotice && (
+        <div
+          data-rc-ui="1"
+          role="status"
+          aria-live="polite"
+          className={`absolute top-16 left-4 z-50 max-w-sm rounded-lg border px-3 py-2 text-xs font-medium shadow-lg backdrop-blur-md ${
+            uploadNotice.kind === "success"
+              ? "bg-emerald-950/85 border-emerald-500/40 text-emerald-200"
+              : "bg-red-950/85 border-red-500/40 text-red-200"
+          }`}
+        >
+          {uploadNotice.message}
+        </div>
+      )}
 
       {/* Reconnecting Overlay */}
       <AnimatePresence>

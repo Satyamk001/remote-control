@@ -106,8 +106,20 @@ impl FileReceiver {
         // Finalize the file
         drop(transfer.file);
 
+        if transfer.bytes_written != transfer.total_size {
+            let _ = fs::remove_file(&transfer.temp_path);
+            return Err(TransferError::InvalidState);
+        }
+
         let final_path = self.downloads_dir.join(&transfer.filename);
-        fs::rename(&transfer.temp_path, &final_path)?;
+        if final_path.exists() {
+            let _ = fs::remove_file(&transfer.temp_path);
+            return Err(TransferError::FileExists);
+        }
+        if let Err(e) = fs::rename(&transfer.temp_path, &final_path) {
+            let _ = fs::remove_file(&transfer.temp_path);
+            return Err(e.into());
+        }
         
         info!("File transfer complete: {:?}", final_path);
         Ok(())

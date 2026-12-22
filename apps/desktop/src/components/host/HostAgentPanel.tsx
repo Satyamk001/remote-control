@@ -214,8 +214,13 @@ export function HostAgentPanel() {
           <div className="space-y-0.5 min-w-0 flex-1">
             <h4 className="text-sm font-semibold text-foreground">Unattended Access</h4>
             <p className="text-[11px] text-muted-foreground">
-              Auto-accept requests only from devices you explicitly mark as trusted when approving.
+              When ON, requests from trusted devices are accepted automatically. All other devices still require approval.
             </p>
+            {trustedDevices.length > 0 && !autoAccept && (
+              <p className="text-[11px] text-amber-400/90">
+                {trustedDevices.length} trusted {trustedDevices.length === 1 ? "device is" : "devices are"} saved, but auto-accept is OFF — they will still need approval.
+              </p>
+            )}
           </div>
           <Button
             variant={autoAccept ? "default" : "outline"}
@@ -240,7 +245,7 @@ export function HostAgentPanel() {
         </div>
         {trustedDevices.length === 0 ? (
           <p className="text-[11px] text-muted-foreground">
-            No trusted devices yet. Approve a request with “Remember this PC” to enable unattended access from that verified device.
+            No trusted devices yet. Approve a request with “Remember this PC” to save a verified device, then turn on Trusted Auto-Accept to let saved devices connect without a prompt.
           </p>
         ) : (
           <div className="space-y-2">
@@ -384,7 +389,7 @@ export function HostAgentPanel() {
                     className="accent-emerald-500 h-3.5 w-3.5 mt-0.5"
                   />
                   <span className="text-[11px] text-muted-foreground">
-                    <span className="font-semibold text-foreground">Remember this PC</span> — allow trusted auto-accept for this verified public key in future.
+                    <span className="font-semibold text-foreground">Remember this PC</span> — add this verified key to trusted devices. Auto-accept also requires “Trusted Auto-Accept” to be ON.
                   </span>
                 </label>
               </div>

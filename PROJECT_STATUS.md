@@ -69,9 +69,12 @@ mocked. These are being replaced with real implementations:
   via an "RCAF" header (sample rate + channels); the viewer plays PCM via the
   Web Audio API. Mute is honored host-side via `DataPacket::ToggleAudio`.
 - **File transfer wiring** (DONE): viewer -> host upload via the Upload button
-  chunks files (16KB, CRC32) over the data channel; the host reassembles with
-  `remote_core::transfer::FileReceiver` (seq + checksum + path-traversal guard)
-  into `./downloads`.
+  uses an acknowledged protocol (`FileOffer` / `FileAccepted` / `FileRejected`,
+  16KB CRC32 chunks, `FileComplete` / `FileCompleteAck` / `FileFailed`); the
+  host reassembles with `remote_core::transfer::FileReceiver` (seq + checksum +
+  path-traversal guard) into `./downloads`. The viewer reports success only
+  after host completion acknowledgment and shows the rejection/failure reason
+  instead of claiming the file was sent.
 - **Per-stage metrics** (DONE): `get_diagnostics` now returns real
   host-measured capture + encode latency, resolution, RTT jitter, and a
   viewer-reported WebCodecs decode latency, in addition to FPS/bitrate/RTT.
@@ -92,7 +95,15 @@ mocked. These are being replaced with real implementations:
   the host toggle Display/Mouse/Keyboard/Clipboard/Files/Audio and the Rust host
   loops enforce them. "Remember this PC" stores verified public keys locally in
   `trusted_devices.json`; trusted auto-accept only applies to remembered devices
-  and can be revoked from the host panel.
+  when **Trusted Auto-Accept** is also ON, and can be revoked from the host
+  panel. The UI explicitly states both conditions and warns when remembered
+  devices still require approval because auto-accept is OFF.
+- **Repeatable two-peer validation** (DONE): `scripts/validate-two-peer.mjs`
+  launches isolated host/viewer instances, drives both via WebView2 CDP, and
+  asserts discovery, approval metadata, rejection, permission enforcement, file
+  accept/reject acknowledgments with SHA-256 verification, trusted auto-accept
+  reconnect, termination, diagnostics, and cleanup. See
+  `docs/self-test-loopback.md`.
 - **Clipboard + multi-monitor** (DONE): `sync_clipboard` command implemented;
   viewer discovers host monitors through the data channel and cycles real
   monitors instead of toggling a hardcoded index.
@@ -104,10 +115,12 @@ mocked. These are being replaced with real implementations:
 
 - **Real-hardware verification**: the hardware encoder and H.264 stream have
   been verified in isolation on this machine's Quick Sync MFT, including
-  OpenH264 decode of real hardware frames. A full two-peer Windows session has
-  NOT yet been run. Runtime verification of WebView2 H.264 decode, hardware
-  encode under live capture, audio format/sync, monitor switching, and file
-  integrity is the next required step.
+  OpenH264 decode of real hardware frames. The full loopback two-peer Windows
+  workflow is automated and passing with `scripts/validate-two-peer.mjs`
+  (discovery, signed approval, permissions, file acknowledgments/SHA-256,
+  trusted auto-accept, termination, live hardware telemetry, diagnostics).
+  True two-machine LAN validation still needs a second physical Windows machine;
+  audio sync and multi-monitor switching remain manual loopback checks.
 - **Known robustness gaps**: audio format header relies on send/connect ordering
   (no explicit handshake); file upload passes the whole buffer through IPC.
 
