@@ -31,7 +31,8 @@ export function ActiveSession({
   onDisconnect: () => void; 
 }) {
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [connectionState, setConnectionState] = useState<"connected" | "reconnecting" | "failed" | "ended">("connected");
+  const [connectionState, setConnectionState] = useState<"awaiting_answer" | "connecting" | "connected" | "reconnecting" | "failed" | "ended">("awaiting_answer");
+  const [slowStart, setSlowStart] = useState(false);
   const [failureReason, setFailureReason] = useState<string>("");
   const [isAudioMuted, setIsAudioMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -43,6 +44,15 @@ export function ActiveSession({
   // explainable without devtools. Cleared once the first frame paints.
   const [videoStatus, setVideoStatus] = useState<string>("Waiting for video…");
   const [firstFramePainted, setFirstFramePainted] = useState(false);
+  const inputReady = useRef(false);
+  inputReady.current = connectionState === "connected" && firstFramePainted;
+
+  useEffect(() => {
+    setSlowStart(false);
+    if (firstFramePainted) return;
+    const timeout = setTimeout(() => setSlowStart(true), 12000);
+    return () => clearTimeout(timeout);
+  }, [connectionState, firstFramePainted]);
   // Real telemetry for the status pill. The host forwards its capture/encode
   // stats to the viewer, and get_diagnostics exposes them to this HUD.
   const [liveMetrics, setLiveMetrics] = useState<{ fps: number; rtt: string } | null>(null);
@@ -141,17 +151,12 @@ export function ActiveSession({
   // single send can be dropped silently; the host switches encoders on any
   // arrival, so repeated sends are safe and self-correcting.
   useEffect(() => {
-    if (videoMode === "detecting" || firstFramePainted) return;
-    let tries = 0;
+    if (connectionState !== "connected" || videoMode === "detecting" || firstFramePainted) return;
     const send = () => invoke("set_codec", { codec: videoMode }).catch(() => {});
     send();
-    const id = setInterval(() => {
-      tries += 1;
-      if (firstFramePainted || tries > 20) { clearInterval(id); return; }
-      send();
-    }, 500);
+    const id = setInterval(send, 1000);
     return () => clearInterval(id);
-  }, [videoMode, firstFramePainted]);
+  }, [connectionState, videoMode, firstFramePainted]);
 
   // Map a viewport cursor position to normalized 0..65535 absolute coordinates
   // over the remote desktop, accounting for `object-contain` letterboxing of the
@@ -253,7 +258,7 @@ export function ActiveSession({
 
     const run = async () => {
       try {
-        setVideoStatus("Connecting to video stream…");
+        setVideoStatus("Connected. Waiting for the first video frame…");
         const resp = await fetch(streamUrl, { signal: abort.signal });
         if (!resp.body) { setVideoStatus("Video stream has no body."); return; }
         const reader = resp.body.getReader();
@@ -572,30 +577,32 @@ export function ActiveSession({
   useEffect(() => {
     // Hydrate initial state in case a rejection/failure fired before this
     // component mounted.
-    invoke<string>("get_connection_state")
-      .then((state) => {
-        if (state === "connected" || state === "reconnecting" || state === "failed" || state === "ended") {
-          setConnectionState(state);
-        }
-      })
-      .catch(() => {});
-
-    const unlisten = listen("connection_state_changed", (event: any) => {
-      const state = event.payload?.state;
-      if (state === "connected" || state === "reconnecting" || state === "failed" || state === "ended") {
+    let disposed = false;
+    let receivedEvent = false;
+    const updateState = (state: string) => {
+      if (state === "awaiting_answer" || state === "connecting" || state === "connected" || state === "reconnecting" || state === "failed" || state === "ended") {
         setConnectionState(state);
         if (state === "connected") setFailureReason("");
       }
+    };
+    const unlisten = listen("connection_state_changed", (event: any) => {
+      if (disposed) return;
+      receivedEvent = true;
+      updateState(event.payload?.state);
       if (typeof event.payload?.reason === "string") {
         setFailureReason(event.payload.reason);
       }
     });
+    unlisten.then(() => invoke<string>("get_connection_state")).then((state) => {
+      if (!disposed && !receivedEvent) updateState(state);
+    }).catch(console.error);
 
     // Only forward input that happens over the remote video surface — never
     // when interacting with our own UI chrome (toolbar, HUD, overlays). Without
     // this, clicking a toolbar button also injects a click into the host
     // desktop (on loopback that opens File Explorer / taskbar items).
     const isOverUiChrome = (target: EventTarget | null): boolean => {
+      if (!inputReady.current) return true;
       let el = target as HTMLElement | null;
       while (el) {
         if (el.dataset && el.dataset.rcUi === "1") return true;
@@ -631,6 +638,7 @@ export function ActiveSession({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!inputReady.current) return;
       if (e.key === "F11") return;
       invoke("send_input_event", { 
         event: { KeyPress: { key_code: e.keyCode, down: true } } 
@@ -638,6 +646,7 @@ export function ActiveSession({
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      if (!inputReady.current) return;
       if (e.key === "F11") return;
       invoke("send_input_event", { 
         event: { KeyPress: { key_code: e.keyCode, down: false } } 
@@ -670,6 +679,7 @@ export function ActiveSession({
     document.addEventListener("fullscreenchange", handleFullscreenChange);
 
     return () => {
+      disposed = true;
       unlisten.then(f => f());
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mousedown", handleMouseDown);
@@ -768,10 +778,22 @@ export function ActiveSession({
 
       {/* Video pipeline status (hidden once the first frame paints) */}
       {!firstFramePainted && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center pointer-events-none p-4">
-          <div className="bg-black/70 border border-border/50 rounded-lg px-4 py-3 text-center max-w-[90vw] sm:max-w-md">
-            <p className="text-sm font-mono text-amber-300 break-words">{videoStatus}</p>
-            <p className="text-[10px] text-muted-foreground mt-1">Video pipeline diagnostic</p>
+        <div data-rc-ui="1" data-video-pending className="absolute inset-0 z-30 flex items-center justify-center p-4 cursor-default">
+          <div role="status" className="bg-card border border-border rounded-lg p-5 text-center max-w-md space-y-3">
+            <p className="text-sm font-semibold text-foreground break-words">
+              {connectionState === "awaiting_answer" ? "Waiting for the host to respond…"
+                : connectionState === "connecting" ? "Host approved. Connecting the two PCs…"
+                : videoStatus}
+            </p>
+            {connectionState === "awaiting_answer" && (
+              <p className="text-xs text-muted-foreground">Check Host Agent on the remote PC. Auto-accept only applies to a PC the host has remembered.</p>
+            )}
+            {slowStart && <p className="text-xs text-amber-300">
+              {connectionState === "awaiting_answer" ? "If no request appears, check that both PCs use the same build and signaling server, with one copy open per PC."
+                : connectionState === "connecting" ? "The network connection is taking longer than expected. A TURN relay may be needed."
+                : "Check the host’s display and capture status. You can also try switching displays."}
+            </p>}
+            <Button variant="outline" onClick={handleDisconnect}>Cancel connection</Button>
           </div>
         </div>
       )}
@@ -785,7 +807,7 @@ export function ActiveSession({
         >
           <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
           <span className="font-semibold text-emerald-400">
-            {liveMetrics ? `${liveMetrics.fps} FPS` : "— FPS"}
+            {connectionState !== "connected" ? "Connecting" : liveMetrics ? `${liveMetrics.fps} FPS` : "— FPS"}
           </span>
           <span className="text-muted-foreground hidden sm:inline">·</span>
           <span className="text-muted-foreground hidden sm:inline">

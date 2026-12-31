@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@/lib/ipc";
 import { Dashboard } from "./components/devices/Dashboard";
 import { ActiveSession } from "./components/session/ActiveSession";
-import { HostAgentPanel } from "./components/host/HostAgentPanel";
+import { HostAgentPanel, type HostStatus } from "./components/host/HostAgentPanel";
 import { BouncingLoader } from "./components/ui/bouncing-loader";
 import { MorphingText } from "./components/ui/morphing-text";
 import { cn } from "@/lib/utils";
@@ -19,6 +19,9 @@ function App() {
   const [streamUrl, setStreamUrl] = useState<string>("");
   const [audioUrl, setAudioUrl] = useState<string>("");
   const [connecting, setConnecting] = useState(false);
+  const [host, setHost] = useState<HostStatus>({ state: "idle" });
+  const [hostError, setHostError] = useState("");
+  const content = useRef<HTMLElement>(null);
 
   // Hosting (screen capture + input injection) is Windows-only. On Linux/macOS
   // the machine can only be a viewer, so hide the Host Agent tab there to avoid
@@ -26,7 +29,40 @@ function App() {
   const isWindows = /Windows|Win32|Win64|WOW64/i.test(navigator.userAgent);
   const tabs = (isWindows ? ["client", "host"] : ["client"]) as Array<"client" | "host">;
 
+  // Incoming requests must be visible even when the Connect tab is open.
+  // The backend shares a transport between viewer and host, so stop polling
+  // before starting an outgoing connection.
+  useEffect(() => {
+    if (!isWindows || activeSession || connecting) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const next = await invoke<HostStatus>("get_host_session_status");
+        if (!disposed) setHost(next);
+      } catch (error) {
+        console.error(error);
+      } finally {
+        if (!disposed) timer = setTimeout(poll, 700);
+      }
+    };
+    poll();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [isWindows, activeSession, connecting]);
+
+  useEffect(() => {
+    setHostError("");
+    if (host.state !== "idle") {
+      setActiveTab("host");
+      content.current?.scrollTo(0, 0);
+    }
+  }, [host.state, host.client_public_key]);
+
   const handleConnect = async (deviceId: string) => {
+    if (host.state !== "idle") {
+      setActiveTab("host");
+      return;
+    }
     setConnecting(true);
     try {
       const res = await invoke<{ video: string; audio: string }>("connect_to_device", { id: deviceId });
@@ -46,7 +82,7 @@ function App() {
   }
 
   return (
-    <div className="flex min-h-screen bg-background">
+    <div className="flex h-screen bg-background">
       {/* Sidebar Navigation — compact rail on narrow windows, full on wider */}
       <aside className="w-16 md:w-64 shrink-0 border-r border-border bg-card flex flex-col p-2 md:p-4 shadow-sm z-10 transition-[width] duration-200">
         <div className="mb-6 h-[40px] flex items-center px-1 md:px-2 overflow-hidden">
@@ -102,7 +138,28 @@ function App() {
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 overflow-auto relative">
+      <main ref={content} className="flex-1 min-w-0 overflow-auto relative">
+        {host.state !== "idle" && (
+          <div role="status" className="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 bg-card border-b border-border p-3 text-sm">
+            <span className="min-w-0 break-all">
+              {host.state === "active" ? "Remote access active" : "Remote access requested"} · {host.client_name || host.client_device_id}
+            </span>
+            {host.state === "active" ? (
+              <button
+                className="rounded-md bg-red-600 hover:bg-red-700 px-4 py-2 text-xs font-semibold text-white"
+                onClick={() => invoke("terminate_host_session").catch(() => setHostError("Could not disconnect. Try again or close Remote Control."))}
+              >
+                Disconnect Session
+              </button>
+            ) : (
+              <button className="rounded-md bg-secondary px-4 py-2 text-xs font-semibold"
+                onClick={() => { setActiveTab("host"); content.current?.scrollTo(0, 0); }}>
+                Review request
+              </button>
+            )}
+            {hostError && <p role="alert">{hostError}</p>}
+          </div>
+        )}
         {connecting && (
           <div className="absolute inset-0 z-50 flex items-center justify-center bg-background/90 backdrop-blur-md p-6">
             <div className="flex flex-col items-center space-y-6">
@@ -113,7 +170,7 @@ function App() {
         )}
         
         {activeTab === "host" && isWindows ? (
-          <HostAgentPanel />
+          <HostAgentPanel status={host} />
         ) : (
           <Dashboard onConnect={handleConnect} />
         )}

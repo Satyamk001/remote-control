@@ -778,6 +778,9 @@ async fn connect_to_device(
     app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
     info!("Connecting to device: {}", display_device_id(&id));
+    if session.active_client.read().await.is_some() || session.pending_offer.read().await.is_some() {
+        return Err("Finish the incoming request or disconnect the current viewer first.".into());
+    }
     let c = client.read().await.clone().ok_or("No signaling client")?;
     let c = &c;
     
@@ -815,26 +818,20 @@ async fn connect_to_device(
         .clone()
         .filter(|k| !k.trim().is_empty());
     *session.permissions.write().await = default_session_permissions();
-    *session.connection_state.write().await = "connected".to_string();
+    *session.connection_state.write().await = "awaiting_answer".to_string();
     *session.disconnected_since.write().await = None;
 
     c.send_join_session(&session_id, &viewer).await;
 
     let (ice_tx, mut ice_rx) = tokio::sync::mpsc::channel::<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>(32);
     let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
-    let (video_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(16);
+    let (video_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(256);
     let (audio_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(64);
     let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     
     let c_clone = c.clone();
     let sid = session_id.clone();
     
-    tokio::spawn(async move {
-        while let Some(candidate) = ice_rx.recv().await {
-            c_clone.send_ice_candidate(&sid, &candidate.candidate, candidate.sdp_mid, candidate.sdp_mline_index).await;
-        }
-    });
-
     let transport = webrtc_lib::transport::WebRtcTransport::new(
         false,
         ice_tx,
@@ -1028,7 +1025,15 @@ async fn connect_to_device(
 
                     // Per-connection reassembly state for `RCVC` chunks.
                     let mut pending = VideoReassembly::default();
-                    while let Ok(chunk) = rx.recv().await {
+                    loop {
+                        let chunk = match rx.recv().await {
+                            Ok(chunk) => chunk,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                pending = VideoReassembly::default();
+                                continue;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
                         // Reassemble transport chunks (`RCVC`) back into the
                         // original `RCV1` frame before relaying to the frontend,
                         // which only understands the `RCV1` framing. Chunks for a
@@ -1088,6 +1093,13 @@ async fn connect_to_device(
     if let Ok(offer) = transport.peer_connection.create_offer(None).await {
         if let Ok(_) = transport.peer_connection.set_local_description(offer.clone()).await {
             c.send_sdp_offer(&session_id, &offer.sdp, &viewer, Some(&proof)).await;
+            // set_local_description can emit candidates immediately. Queue the
+            // offer first so the host cannot clear these as stale candidates.
+            tokio::spawn(async move {
+                while let Some(candidate) = ice_rx.recv().await {
+                    c_clone.send_ice_candidate(&sid, &candidate.candidate, candidate.sdp_mid, candidate.sdp_mline_index).await;
+                }
+            });
             return Ok(serde_json::json!({ "video": stream_url, "audio": audio_url }));
         }
     }
@@ -1335,15 +1347,7 @@ async fn get_host_session_status(session: tauri::State<'_, AppSession>) -> Resul
             let duration = active_since
                 .map(|t| format_duration(t.elapsed().as_secs()))
                 .unwrap_or_else(|| "00:00".to_string());
-            let measured_fps = CURRENT_FPS.load(Ordering::Relaxed);
-            let (_q, delay_ms) = adaptive_params(latency_ms);
-            let fps = if measured_fps > 0 {
-                measured_fps
-            } else if delay_ms > 0 {
-                (1000 / delay_ms) as usize
-            } else {
-                0
-            };
+            let fps = CURRENT_FPS.load(Ordering::Relaxed);
             let permissions = session.permissions.read().await.clone();
             
             return Ok(serde_json::json!({
@@ -1505,12 +1509,6 @@ async fn process_offer_internal(
         
         let c_clone = c.clone();
         let sid = session_id.clone();
-        
-        tokio::spawn(async move {
-            while let Some(candidate) = ice_rx.recv().await {
-                c_clone.send_ice_candidate(&sid, &candidate.candidate, candidate.sdp_mid, candidate.sdp_mline_index).await;
-            }
-        });
         
         if let Ok(transport) = webrtc_lib::transport::WebRtcTransport::new(
             true,
@@ -2146,6 +2144,12 @@ async fn process_offer_internal(
                 )
             };
             c.send_sdp_answer(&session_id, &answer.sdp, Some(&host_proof)).await;
+            // The viewer must receive the answer before adding ICE candidates.
+            tokio::spawn(async move {
+                while let Some(candidate) = ice_rx.recv().await {
+                    c_clone.send_ice_candidate(&sid, &candidate.candidate, candidate.sdp_mid, candidate.sdp_mline_index).await;
+                }
+            });
 
             let transport = std::sync::Arc::new(transport);
             *session.webrtc.write().await = Some(transport.clone());
@@ -2471,8 +2475,27 @@ async fn handle_signaling_event(
                         return;
                     }
                 };
+                {
+                    let mut phase = state.connection_state.write().await;
+                    if phase.as_str() == "awaiting_answer" {
+                        *phase = "connecting".to_string();
+                        let _ = app_handle.emit_all("connection_state_changed", serde_json::json!({"state":"connecting"}));
+                    }
+                }
                 if let Err(e) = transport.peer_connection.set_remote_description(answer).await {
                     error!("Failed to apply SDP answer: {}", e);
+                    *state.connection_state.write().await = "failed".to_string();
+                    let _ = app_handle.emit_all("connection_state_changed", serde_json::json!({
+                        "state":"failed", "reason":"Could not establish a session with the host."
+                    }));
+                    return;
+                }
+                // Older hosts may have sent candidates ahead of the answer.
+                let pending: Vec<_> = state.pending_ice.write().await.drain(..).collect();
+                for ice in pending {
+                    if let Err(e) = transport.peer_connection.add_ice_candidate(ice).await {
+                        warn!("Failed to apply queued ICE candidate: {}", e);
+                    }
                 }
             }
         }
@@ -2499,7 +2522,11 @@ async fn handle_signaling_event(
             };
             let transport_opt = state.webrtc.read().await.clone();
             if let Some(transport) = transport_opt {
-                let _ = transport.peer_connection.add_ice_candidate(init).await;
+                if transport.peer_connection.remote_description().await.is_none() {
+                    state.pending_ice.write().await.push(init);
+                } else if let Err(e) = transport.peer_connection.add_ice_candidate(init).await {
+                    warn!("Failed to apply ICE candidate: {}", e);
+                }
             } else {
                 state.pending_ice.write().await.push(init);
             }

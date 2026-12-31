@@ -2,7 +2,6 @@ import { useState, useEffect } from "react";
 import { invoke } from "@/lib/ipc";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
-import { GlowCard } from "../ui/glow-card";
 import { HyperText } from "../ui/hyper-text";
 import { 
   ShieldAlert, 
@@ -38,7 +37,7 @@ interface TrustedDevice {
   added_at: number;
 }
 
-interface HostStatus {
+export interface HostStatus {
   state: "idle" | "awaiting_approval" | "active";
   reconnecting?: boolean;
   client_name?: string;
@@ -73,9 +72,8 @@ const PERMISSION_LABELS: Array<{ key: keyof HostPermissions; label: string }> = 
   { key: "audio", label: "Audio" },
 ];
 
-export function HostAgentPanel() {
+export function HostAgentPanel({ status }: { status: HostStatus }) {
   const [deviceId, setDeviceId] = useState("Loading...");
-  const [status, setStatus] = useState<HostStatus>({ state: "idle" });
   const [copied, setCopied] = useState(false);
   const [autoAccept, setAutoAccept] = useState(false);
   const [permissions, setPermissions] = useState<HostPermissions>(DEFAULT_PERMISSIONS);
@@ -93,19 +91,12 @@ export function HostAgentPanel() {
     invoke<boolean>("get_auto_accept").then(setAutoAccept).catch(console.error);
     refreshTrustedDevices();
 
-    const interval = setInterval(() => {
-      invoke<HostStatus>("get_host_session_status")
-        .then((next) => {
-          setStatus(next);
-          // Reset approval-only controls once the request leaves the pending state.
-          if (next.state !== "awaiting_approval") {
-            setRememberDevice(false);
-          }
-        })
-        .catch(console.error);
-    }, 1000);
-    return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    setRememberDevice(false);
+    setPermissions(DEFAULT_PERMISSIONS);
+  }, [status.state, status.client_public_key]);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(deviceId);
@@ -134,10 +125,6 @@ export function HostAgentPanel() {
       .catch(console.error);
   };
 
-  const handleDisconnect = () => {
-    invoke("terminate_host_session").catch(console.error);
-  };
-
   const toggleAutoAccept = () => {
     const nextState = !autoAccept;
     invoke("toggle_auto_accept", { enabled: nextState })
@@ -146,7 +133,7 @@ export function HostAgentPanel() {
   };
 
   return (
-    <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-5xl mx-auto">
+    <div className="p-4 sm:p-6 lg:p-8 flex flex-col gap-6 max-w-5xl mx-auto">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/40 pb-5">
         <div className="flex items-center gap-3 min-w-0">
@@ -284,12 +271,13 @@ export function HostAgentPanel() {
         {status.state === "awaiting_approval" && (
           <motion.div
             key="awaiting_approval"
+            className="order-first"
             initial={{ opacity: 0, scale: 0.97 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.97 }}
             transition={{ duration: 0.2 }}
           >
-            <GlowCard accentColor="#eab308" className="w-full h-auto min-h-[220px]" showRay={false}>
+            <section className="w-full rounded-2xl border border-amber-500/40 bg-card p-4">
               <div className="flex items-center justify-between gap-3 mb-3">
                 <div className="flex items-center gap-2 text-amber-400">
                   <ShieldAlert className="h-5 w-5" />
@@ -410,7 +398,7 @@ export function HostAgentPanel() {
                   Reject
                 </Button>
               </div>
-            </GlowCard>
+            </section>
           </motion.div>
         )}
 
@@ -418,19 +406,20 @@ export function HostAgentPanel() {
         {status.state === "active" && (
           <motion.div
             key="active_session"
+            className="order-first"
             initial={{ opacity: 0, scale: 0.97 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.97 }}
             transition={{ duration: 0.2 }}
           >
-            <GlowCard accentColor="#ef4444" className="w-full h-auto min-h-[240px]" showRay={true}>
+            <section className="w-full rounded-2xl border border-red-500/40 bg-card p-4">
               <div className="flex items-center justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2 text-red-500">
                   <Activity className="h-5 w-5 animate-pulse" />
                   <h3 className="text-lg font-bold text-foreground">Session Active</h3>
                 </div>
                 <Badge variant="destructive" className="animate-pulse px-2 py-0 text-[10px]">
-                  Streaming
+                  {status.reconnecting ? "Reconnecting" : status.fps ? "Streaming" : "Starting"}
                 </Badge>
               </div>
 
@@ -462,7 +451,7 @@ export function HostAgentPanel() {
 
                 <div className="bg-secondary/30 border border-border/30 rounded-lg p-2.5">
                   <span className="text-[10px] text-muted-foreground uppercase tracking-wider block">FPS</span>
-                  <span className="font-semibold text-xs font-mono text-foreground block">{status.fps || 60} FPS</span>
+                  <span className="font-semibold text-xs font-mono text-foreground block">{status.fps ?? 0} FPS</span>
                 </div>
 
                 <div className="bg-secondary/30 border border-border/30 rounded-lg p-2.5">
@@ -471,14 +460,7 @@ export function HostAgentPanel() {
                 </div>
               </div>
 
-              <Button 
-                variant="destructive" 
-                className="w-full text-xs font-semibold py-2.5 h-auto bg-red-600 hover:bg-red-700 active:scale-98 transition-all" 
-                onClick={handleDisconnect}
-              >
-                Disconnect Session
-              </Button>
-            </GlowCard>
+            </section>
           </motion.div>
         )}
 

@@ -357,6 +357,20 @@ async function clickViewerConnect(viewer, hostDisplayId) {
   assert(clicked === true, `viewer clicked Connect for host ${hostDisplayId}`);
 }
 
+// Element.click() also works on clipped buttons. Verify the user can actually
+// reach each control with a mouse, including after scrolling the host panel.
+async function checkHostButton(host, label, scroll = true) {
+  await host.waitFor(`(() => {
+    const button = Array.from(document.querySelectorAll('button'))
+      .find(b => b.innerText.trim() === ${JSON.stringify(label)});
+    if (!button || button.disabled) return false;
+    if (${scroll}) button.scrollIntoView({ block: 'center' });
+    const r = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  })()`, `reachable host button: ${label}`);
+  assert(true, `host can click ${label}`);
+}
+
 async function waitForViewerSession(viewer) {
   await viewer.waitFor(
     `(async()=>((await window.__TAURI__.invoke('get_connection_state'))==='connected'))()`,
@@ -366,6 +380,7 @@ async function waitForViewerSession(viewer) {
     `(() => {
       const c = document.querySelector('canvas');
       return !!c && c.width > 0 && c.height > 0 &&
+        !document.querySelector('[data-video-pending]') &&
         !document.body.innerText.includes('Video pipeline diagnostic');
     })()`,
     "viewer canvas to paint a decoded frame",
@@ -442,21 +457,9 @@ async function run() {
   assert(/^[0-9A-F]{4}-[0-9A-F]{4}$/.test(viewerId), `viewer Device ID is short format (${viewerId})`);
   assert(hostId !== viewerId, "host and viewer have distinct Device IDs");
 
-  // Put the host on Host Agent so approval/status controls are mounted.
-  await hostCdp.waitFor(
-    `Array.from(document.querySelectorAll('button')).some((x) => x.innerText.replace(/\\s+/g, ' ').trim() === 'Host Agent')`,
-    "host navigation tabs",
-  );
-  const hostTabClicked = await hostCdp.eval(`(() => {
-    const b = Array.from(document.querySelectorAll('button'))
-      .find((x) => x.innerText.replace(/\\s+/g, ' ').trim() === 'Host Agent');
-    if (!b) return false;
-    b.click();
-    return true;
-  })()`);
-  assert(hostTabClicked === true, "host opened the Host Agent tab");
-  await hostCdp.waitFor(`document.body.innerText.includes('Trusted Auto-Accept')`, "host agent controls");
+  // Leave the host on Connect. Incoming requests must surface automatically.
   assert((await hostCdp.invoke("get_auto_accept")) === false, "trusted auto-accept starts OFF for a fresh host profile");
+  await hostCdp.invoke("toggle_auto_accept", { enabled: true });
 
   // Wait for discovery, then start a connection request.
   await viewerCdp.waitFor(
@@ -467,6 +470,10 @@ async function run() {
   await clickViewerConnect(viewerCdp, hostId);
 
   await waitForHostState(hostCdp, "awaiting_approval");
+  await viewerCdp.waitFor(`document.body.innerText.includes("Waiting for the host to respond")`, "viewer waiting for approval");
+  await checkHostButton(hostCdp, "Approve Access");
+  await checkHostButton(hostCdp, "Reject");
+  assert(await hostCdp.invoke("get_auto_accept"), "unknown viewer still requires approval with auto-accept ON");
   const pending = await hostCdp.invoke("get_host_session_status");
   assert(pending.client_verified === true, "host approval shows Verified badge state");
   assert(pending.client_device_id === viewerId, "host approval Device ID matches viewer");
@@ -505,6 +512,10 @@ async function run() {
   assert(returned === true, "viewer returned to dashboard after rejection");
   await viewerCdp.waitFor(`!document.querySelector('canvas')`, "viewer dashboard after rejection");
   await waitForHostState(hostCdp, "idle");
+
+  await hostCdp.eval(`Array.from(document.querySelectorAll('button'))
+    .find(b => b.innerText.includes('Trusted Auto-Accept: ON')).click()`);
+  await hostCdp.waitFor(`document.body.innerText.includes('Trusted Auto-Accept: OFF')`, "manual approval mode");
 
   // Second request: approve with Keyboard + Files disabled and Remember checked.
   await clickViewerConnect(viewerCdp, hostId);
@@ -557,6 +568,8 @@ async function run() {
   assert(true, "host UI warns that trusted devices still require approval while auto-accept is OFF");
 
   // Host-initiated termination; viewer must return to dashboard and host stay idle.
+  await hostCdp.eval("document.querySelector('main').scrollTop = 10000");
+  await checkHostButton(hostCdp, "Disconnect Session", false);
   const hostStop = await hostCdp.eval(`(() => {
     const b = Array.from(document.querySelectorAll('button'))
       .find((x) => x.innerText.replace(/\\s+/g, ' ').trim() === 'Disconnect Session');
@@ -593,6 +606,7 @@ async function run() {
   assert(autoAccepted.permissions?.files === true, "auto-accepted trusted session restores default permissions");
   await waitForViewerSession(viewerCdp);
   assert(true, "remembered viewer auto-accepted without a new approval prompt");
+  await checkHostButton(hostCdp, "Disconnect Session", false);
 
   // Successful upload: wait for host ack, then verify bytes/hash.
   const acceptName = `rc-validation-accept-${runId}.bin`;
